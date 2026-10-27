@@ -6,10 +6,17 @@
  * privilegiada en silencio), así que viven en su propio módulo con tests.
  */
 
+/** Todas las vistas de la app. Única definición: App, Sidebar y MobileNav la importan. */
+export type AppView =
+  | 'clients' | 'inventory' | 'prices' | 'create_project' | 'manage_projects'
+  | 'summary' | 'settings' | 'audit' | 'profile_admin' | 'quoter'
+  | 'notifications' | 'downloads' | 'approvals' | 'performance' | 'gestion';
+
 // Refleja el gating del Sidebar, pero se valida en el RENDER (no solo ocultando el ítem),
 // para que ninguna vista privilegiada se renderice si se llega por otra vía — p.ej. un link
 // de notificación que hace setCurrentView directo.
-export const ADMIN_ONLY_VIEWS = ['audit', 'downloads', 'profile_admin', 'create_project', 'manage_projects'];
+// 'gestion' (Gestión del Proyecto) expone UF total, cobranza y morosidad: es de gerencia.
+export const ADMIN_ONLY_VIEWS = ['audit', 'downloads', 'profile_admin', 'create_project', 'manage_projects', 'gestion'];
 
 export function canViewView(role: string, view: string): boolean {
   if (role === 'Admin') return true;

@@ -2,14 +2,10 @@ import React, { useEffect, useState } from 'react';
 import {
   Users, Building, Tag, PieChart, ClipboardList, Shield, Bell, Calculator,
   Download, LogOut, CheckSquare, TrendingUp, Archive, Settings, ChevronDown,
-  PlusCircle, Menu, X,
+  PlusCircle, Menu, X, Gauge,
 } from 'lucide-react';
 import { Project, User } from '../types';
-
-type AppView =
-  | 'clients' | 'inventory' | 'prices' | 'create_project' | 'manage_projects'
-  | 'summary' | 'settings' | 'audit' | 'profile_admin' | 'quoter'
-  | 'notifications' | 'downloads' | 'approvals' | 'performance';
+import { canViewView, type AppView } from '../utils/viewAccess';
 
 interface MobileNavProps {
   currentView: string;
@@ -35,21 +31,17 @@ const PRIMARY: NavItem[] = [
   { id: 'clients', label: 'Clientes', icon: Users },
 ];
 
+/** Menú recortado de Ventas: es una decisión de navegación, no de acceso (igual que en Sidebar). */
+const VENTAS_NAV: AppView[] = ['quoter', 'clients', 'prices', 'inventory', 'notifications', 'settings', 'performance'];
+
 /**
- * Misma visibilidad que Sidebar.tsx. No se extrajo de ahí para no tocar el markup
- * de escritorio; si cambia un rol en el sidebar, hay que reflejarlo acá.
+ * El acceso sale de canViewView (utils/viewAccess.ts), la misma regla que el guard de
+ * render de App: antes había acá una copia a mano que había que mantener sincronizada,
+ * y una vista nueva quedaba expuesta u oculta en móvil por olvido.
  */
-function canSee(role: string, id: string): boolean {
-  if (['audit', 'downloads', 'profile_admin', 'manage_projects', 'create_project'].includes(id)) {
-    return role === 'Admin';
-  }
-  if (id === 'approvals') return ['JefeSala', 'Supervisor', 'Admin'].includes(role);
-  if (id === 'performance') return role !== 'Lectura';
-  if (id === 'summary') return role !== 'Ventas';
-  if (role === 'Ventas') {
-    return ['quoter', 'clients', 'prices', 'inventory', 'notifications', 'settings'].includes(id);
-  }
-  return true;
+export function canSee(role: string, id: AppView): boolean {
+  if (!canViewView(role, id)) return false;
+  return role !== 'Ventas' || VENTAS_NAV.includes(id);
 }
 
 export const MobileNav: React.FC<MobileNavProps> = ({
@@ -83,6 +75,7 @@ export const MobileNav: React.FC<MobileNavProps> = ({
   const moreCatalog: Array<NavItem & { badge?: number }> = [
     { id: 'notifications', label: 'Notificaciones', icon: Bell, badge: unreadNotificationsCount },
     { id: 'summary', label: 'Resumen', icon: PieChart },
+    { id: 'gestion', label: 'Gestión del proyecto', icon: Gauge },
     { id: 'prices', label: 'Lista de precios', icon: Tag },
     { id: 'approvals', label: 'Aprobaciones', icon: CheckSquare, badge: pendingApprovalsCount },
     { id: 'performance', label: 'Performance', icon: TrendingUp },

@@ -49,6 +49,12 @@ describe('canViewView', () => {
     }
   });
 
+  it('Gestión del Proyecto es solo Admin', () => {
+    expect(ADMIN_ONLY_VIEWS).toContain('gestion');
+    expect(canViewView('Admin', 'gestion')).toBe(true);
+    expect(canViewView('Supervisor', 'gestion')).toBe(false);
+  });
+
   it('aprobaciones sigue siendo de Supervisor, JefeSala y Admin', () => {
     expect(canViewView('Supervisor', 'approvals')).toBe(true);
     expect(canViewView('JefeSala', 'approvals')).toBe(true);

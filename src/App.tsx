@@ -25,9 +25,11 @@ const ApprovalsView = React.lazy(() =>
   import('./components/ApprovalsView').then(m => ({ default: m.ApprovalsView })));
 const SalesPerformanceView = React.lazy(() =>
   import('./components/SalesPerformanceView').then(m => ({ default: m.SalesPerformanceView })));
+const ProjectManagementView = React.lazy(() =>
+  import('./components/ProjectManagementView').then(m => ({ default: m.ProjectManagementView })));
 import { Shield, User as UserIcon, ChevronUp, ChevronDown, RefreshCw, Lock, Unlock } from 'lucide-react';
 import { ToastContainer, ToastMessage } from './components/Toast';
-import { canViewView, vistaInicial } from './utils/viewAccess';
+import { canViewView, vistaInicial, type AppView } from './utils/viewAccess';
 
 // Lazy-loaded heavy module — jsPDF only downloads when user opens the Quoter
 const Quoter = React.lazy(() => import('./components/Quoter').then(m => ({ default: m.Quoter })));
@@ -71,7 +73,7 @@ const App: React.FC = () => {
   const tokenRef = useRef<string>('');
 
   // ── App State ─────────────────────────────────────────────────────────────
-  const [currentView, setCurrentView] = useState<'clients' | 'inventory' | 'prices' | 'create_project' | 'manage_projects' | 'summary' | 'settings' | 'audit' | 'profile_admin' | 'quoter' | 'notifications' | 'downloads' | 'approvals' | 'performance'>('summary');
+  const [currentView, setCurrentView] = useState<AppView>('summary');
   const [clients, setClients] = useState<Client[]>([]);
   const [units, setUnits] = useState<RealEstateUnit[]>([]);
   const [projects, setProjects] = useState<Project[]>([]);
@@ -1124,6 +1126,11 @@ const App: React.FC = () => {
                 />
               </React.Suspense>
             )}
+            {renderView === 'gestion' && (
+              <React.Suspense fallback={<LazyFallback />}>
+                <ProjectManagementView units={currentProjectUnits} projectName={proyectoActual?.nombre} onSelectUnit={handleSelectUnitFromClient} />
+              </React.Suspense>
+            )}
             {renderView === 'approvals' && (
               <React.Suspense fallback={<LazyFallback />}>
                 <ApprovalsView currentUser={currentUser} />
@@ -1150,7 +1157,8 @@ const App: React.FC = () => {
       <ToastContainer toasts={toasts} onRemove={removeToast} />
 
       {process.env.NODE_ENV === 'development' && (
-      <div className="fixed bottom-6 right-6 z-[9999] flex flex-col items-end">
+      // En móvil va sobre la barra de navegación inferior (MobileNav): a bottom-6 tapaba "Más".
+      <div className="fixed bottom-24 md:bottom-6 right-6 z-[9999] flex flex-col items-end">
           {isSimulatorExpanded ? (
               <div className="bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-2xl shadow-2xl overflow-hidden mb-3 animate-in slide-in-from-bottom-2 duration-200 w-64">
                   <div className="bg-gray-900 text-white p-4 flex justify-between items-center">

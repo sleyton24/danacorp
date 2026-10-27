@@ -1,10 +1,11 @@
 import React from 'react';
-import { Users, Settings, Building, Tag, ChevronDown, PlusCircle, PieChart, ClipboardList, Shield, Bell, Calculator, Download, LogOut, CheckSquare, TrendingUp, Archive } from 'lucide-react';
+import { Users, Settings, Building, Tag, ChevronDown, PlusCircle, PieChart, ClipboardList, Shield, Bell, Calculator, Download, LogOut, CheckSquare, TrendingUp, Archive, Gauge } from 'lucide-react';
 import { Project, User } from '../types';
+import type { AppView } from '../utils/viewAccess';
 
 interface SidebarProps {
   currentView: string;
-  onChangeView: (view: 'clients' | 'inventory' | 'prices' | 'create_project' | 'manage_projects' | 'summary' | 'settings' | 'audit' | 'profile_admin' | 'quoter' | 'notifications' | 'downloads' | 'approvals' | 'performance') => void;
+  onChangeView: (view: AppView) => void;
   projects: Project[];
   currentProjectId: string | null;
   onSelectProject: (id: string) => void;
@@ -27,6 +28,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
 }) => {
   const menuItems = [
     { id: 'summary', label: 'Resumen', icon: PieChart, adminOnly: false },
+    { id: 'gestion', label: 'Gestión del proyecto', icon: Gauge, adminOnly: true },
     { id: 'quoter', label: 'Cotizador', icon: Calculator, adminOnly: false },
     { id: 'clients', label: 'Clientes', icon: Users, adminOnly: false },
     { id: 'inventory', label: 'Inventario', icon: Building, adminOnly: false },
