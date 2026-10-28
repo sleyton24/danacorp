@@ -1128,7 +1128,7 @@ const App: React.FC = () => {
             )}
             {renderView === 'gestion' && (
               <React.Suspense fallback={<LazyFallback />}>
-                <ProjectManagementView units={currentProjectUnits} projectName={proyectoActual?.nombre} onSelectUnit={handleSelectUnitFromClient} />
+                <ProjectManagementView units={currentProjectUnits} projectId={currentProjectId} projectName={proyectoActual?.nombre} terminado={!!proyectoActual?.archivado} onSelectUnit={handleSelectUnitFromClient} showToast={showToast} />
               </React.Suspense>
             )}
             {renderView === 'approvals' && (

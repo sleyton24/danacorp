@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { calcularKpisGestion, cuotasVencidas, ultimosMeses } from '../src/utils/gestionKpis';
+import { calcularKpisGestion, cuotasVencidas, ultimosMeses, calcularAvanceMeta, calcularFlujoPeriodo } from '../src/utils/gestionKpis';
 import { RealEstateUnit, PaymentItem } from '../src/types';
 
 const unidad = (over: Partial<RealEstateUnit> = {}): RealEstateUnit => ({
@@ -104,5 +104,75 @@ describe('calcularKpisGestion', () => {
     const k2 = calcularKpisGestion([unidad()], AHORA);
     expect(k2.comercial.velocidadMensual).toBe(0);
     expect(k2.comercial.mesesParaAgotar).toBeNull();
+  });
+});
+
+describe('calcularAvanceMeta', () => {
+  // 10 deptos de 1000 UF; 4 vendidos con promesa en los últimos 6 meses → 4/6 u/mes.
+  const deptos = Array.from({ length: 10 }, (_, i) => unidad({
+    id: `d${i}`, numero: String(100 + i), precioVenta: 1000,
+    estado: i < 4 ? 'Promesado' : 'Disponible',
+    fechaPromesa: i < 4 ? `2026-0${6 + (i % 3)}-15` : undefined,
+  }));
+  const k = calcularKpisGestion(deptos, AHORA);
+
+  it('sin metas no juzga ritmo', () => {
+    const a = calcularAvanceMeta(k, { metaUf: null, fechaObjetivoVenta: null }, AHORA);
+    expect(a.estado).toBe('sin-meta');
+    expect(a.velocidadRequerida).toBeNull();
+    expect(a.unidadesRestantes).toBe(6);
+  });
+
+  it('% de meta UF y UF faltante', () => {
+    const a = calcularAvanceMeta(k, { metaUf: 8000, fechaObjetivoVenta: null }, AHORA);
+    expect(a.pctMetaUf).toBe(50);
+    expect(a.ufFaltante).toBe(4000);
+  });
+
+  it('atrasado: quedan 6 deptos y ~3 meses, pero se venden 0,67/mes', () => {
+    const a = calcularAvanceMeta(k, { metaUf: 10000, fechaObjetivoVenta: '2027-01-15' }, AHORA);
+    expect(a.estado).toBe('atrasado');
+    expect(a.velocidadRequerida!).toBeGreaterThan(1.9);
+    expect(a.ufRequeridaMes!).toBeGreaterThan(1900);
+    expect(a.fechaProyectadaFin).not.toBeNull();
+  });
+
+  it('adelantado: con 2 años de plazo la velocidad actual sobra', () => {
+    const a = calcularAvanceMeta(k, { metaUf: null, fechaObjetivoVenta: '2028-10-15' }, AHORA);
+    expect(a.estado).toBe('adelantado');
+  });
+
+  it('vencida: la fecha objetivo ya pasó sin cumplir la meta', () => {
+    const a = calcularAvanceMeta(k, { metaUf: 10000, fechaObjetivoVenta: '2026-09-01' }, AHORA);
+    expect(a.estado).toBe('vencida');
+  });
+
+  it('cumplida: la UF vendida ya alcanzó la meta', () => {
+    const a = calcularAvanceMeta(k, { metaUf: 3000, fechaObjetivoVenta: '2027-01-15' }, AHORA);
+    expect(a.estado).toBe('cumplida');
+  });
+});
+
+describe('calcularFlujoPeriodo', () => {
+  const units = [
+    // Promesa en septiembre, escriturada en octubre: cuenta como promesa de septiembre.
+    unidad({ id: 'a', estado: 'Escriturado', precioVenta: 2000, fechaPromesa: '2026-09-05', fechaEscritura: '2026-10-02',
+      planPagos: [
+        { ...cuota('100', 'Pagado', '2026-09-10'), fechaPagoReal: '2026-10-01' },
+        cuota('50', 'Pagado', '2026-09-20'),
+      ] }),
+    unidad({ id: 'b', estado: 'Promesado', precioVenta: 1500, fechaPromesa: '2026-10-08' }),
+  ];
+  const septiembre: [Date, Date] = [new Date(2026, 8, 1), new Date(2026, 9, 1)];
+  const octubre: [Date, Date] = [new Date(2026, 9, 1), new Date(2026, 10, 1)];
+
+  it('promesas por fecha de promesa, escrituras por fecha de escritura', () => {
+    expect(calcularFlujoPeriodo(units, septiembre)).toMatchObject({ promesas: 1, ufPromesas: 2000, escrituras: 0 });
+    expect(calcularFlujoPeriodo(units, octubre)).toMatchObject({ promesas: 1, ufPromesas: 1500, escrituras: 1, ufEscrituras: 2000 });
+  });
+
+  it('recaudado usa la fecha de pago real si existe, si no la programada', () => {
+    expect(calcularFlujoPeriodo(units, septiembre).recaudado).toBe(50);
+    expect(calcularFlujoPeriodo(units, octubre).recaudado).toBe(100);
   });
 });

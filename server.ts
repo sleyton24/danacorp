@@ -2385,7 +2385,40 @@ app.get('/api/projects/:id/config', requireAuth, async (req, res) => {
     duracionReservaDias: row.dias_duracion_reserva,
     maxCuotas: row.max_cuotas,
     horasSolicitudAprobacionReserva: row.horas_solicitud_aprobacion_reserva,
+    metaUf: row.meta_uf ?? null,
+    fechaObjetivoVenta: row.fecha_objetivo_venta ?? null,
   });
+});
+
+/**
+ * Metas comerciales del proyecto (pantalla Gestión del Proyecto). Endpoint propio y no
+ * POST /config: aquel reescribe TODA la fila con defaults para lo que no viene en el body,
+ * así que guardar solo las metas por ahí borraría dirección, reserva, bono pie, etc.
+ * null en un campo = quitar esa meta.
+ */
+app.put('/api/projects/:id/metas', requireAuth, requireRole('Admin'), bloquearSiTerminado(desdeParams('id')), async (req, res) => {
+  await auditProjectAccess(req, req.params.id, 'PUT /api/projects/:id/metas');
+  const { metaUf, fechaObjetivoVenta } = req.body as { metaUf?: unknown; fechaObjetivoVenta?: unknown };
+
+  if (metaUf !== null && metaUf !== undefined && !(typeof metaUf === 'number' && Number.isFinite(metaUf) && metaUf > 0)) {
+    res.status(400).json({ error: 'metaUf debe ser un número mayor que 0, o null' }); return;
+  }
+  if (fechaObjetivoVenta !== null && fechaObjetivoVenta !== undefined
+    && !(typeof fechaObjetivoVenta === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(fechaObjetivoVenta)
+      && !isNaN(new Date(`${fechaObjetivoVenta}T00:00:00`).getTime()))) {
+    res.status(400).json({ error: 'fechaObjetivoVenta debe tener formato AAAA-MM-DD, o null' }); return;
+  }
+
+  const result = await db.prepare(
+    'UPDATE project_configs SET meta_uf = ?, fecha_objetivo_venta = ?, updated_at = ? WHERE project_id = ?',
+  ).run(metaUf ?? null, fechaObjetivoVenta ?? null, new Date().toISOString(), req.params.id);
+  if (!result.changes) { res.status(404).json({ error: 'Config no encontrada' }); return; }
+
+  const userId = (req as AuthenticatedRequest).userId;
+  const user = await getUserById(userId);
+  createAuditLog(userId, user?.name || '', user?.role || '', 'Metas del proyecto', 'Project', req.params.id,
+    `Meta UF: ${metaUf ?? '—'} · Fecha objetivo de venta: ${fechaObjetivoVenta ?? '—'}`);
+  res.json({ ok: true, metaUf: metaUf ?? null, fechaObjetivoVenta: fechaObjetivoVenta ?? null });
 });
 
 app.post('/api/projects/:id/config', requireAuth, requireRole('Admin', 'Supervisor'), bloquearSiTerminado(desdeParams('id')), async (req, res) => {
@@ -3567,6 +3600,9 @@ if (isMain) {
       await db.prepare(`ALTER TABLE project_configs ADD COLUMN IF NOT EXISTS max_cuotas INTEGER NOT NULL DEFAULT 36`).run();
       await db.prepare(`ALTER TABLE project_configs ADD COLUMN IF NOT EXISTS dias_duracion_reserva INTEGER NOT NULL DEFAULT 10`).run();
       await db.prepare(`ALTER TABLE project_configs ADD COLUMN IF NOT EXISTS horas_solicitud_aprobacion_reserva INTEGER NOT NULL DEFAULT 72`).run();
+      // ── Metas comerciales (Gestión del Proyecto) ─────────────────────────
+      await db.prepare(`ALTER TABLE project_configs ADD COLUMN IF NOT EXISTS meta_uf DOUBLE PRECISION`).run();
+      await db.prepare(`ALTER TABLE project_configs ADD COLUMN IF NOT EXISTS fecha_objetivo_venta TEXT`).run();
       // Port ÚNICO del dato de reserva desde la columna mal nombrada duracion_cotizacion_dias.
       // Guardado con flag para no re-machacar ediciones futuras (init() corre en cada arranque).
       {

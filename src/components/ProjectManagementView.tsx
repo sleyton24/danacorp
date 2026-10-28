@@ -1,14 +1,20 @@
 import React, { useMemo } from 'react';
-import { TrendingUp, Wallet, FileSignature, AlertTriangle } from 'lucide-react';
+import { TrendingUp, Wallet, FileSignature, AlertTriangle, CalendarRange } from 'lucide-react';
 import { RealEstateUnit } from '../types';
 import { formatUF } from '../utils/format';
 import { calcularKpisGestion } from '../utils/gestionKpis';
 import { TarjetaKpi } from './analitica/TarjetaKpi';
+import { MetasProyecto } from './gestion/MetasProyecto';
+import { FlujoPeriodo } from './gestion/FlujoPeriodo';
 
 interface ProjectManagementViewProps {
   units: RealEstateUnit[];
+  projectId?: string | null;
   projectName?: string;
+  /** Proyecto terminado: metas en solo lectura. */
+  terminado?: boolean;
   onSelectUnit?: (unit: RealEstateUnit) => void;
+  showToast?: (message: string, type?: 'success' | 'error' | 'warning') => void;
 }
 
 const fmt = formatUF;
@@ -46,7 +52,7 @@ const Avance: React.FC<{ label: string; pct: number; detalle: string; color: str
  * de negocio — avance comercial, ingresos/cobranza y escrituración. Todo es acumulado
  * salvo la velocidad de venta (promedio de los últimos 6 meses) y la serie mensual.
  */
-export const ProjectManagementView: React.FC<ProjectManagementViewProps> = ({ units, projectName, onSelectUnit }) => {
+export const ProjectManagementView: React.FC<ProjectManagementViewProps> = ({ units, projectId, projectName, terminado, onSelectUnit, showToast }) => {
   const k = useMemo(() => calcularKpisGestion(units, new Date()), [units]);
   const { comercial: c, cobranza: cb, escrituracion: e } = k;
   const maxSerie = Math.max(1, ...c.serie.map(p => Math.max(p.ventas, p.escrituras)));
@@ -67,6 +73,12 @@ export const ProjectManagementView: React.FC<ProjectManagementViewProps> = ({ un
         <Avance label="Escriturado" pct={e.pctEscriturado} color="#059669"
           detalle={`${e.escrituradas} escrituras · ${e.porEscriturar} promesas por escriturar`} />
       </div>
+
+      {projectId && <MetasProyecto key={projectId} projectId={projectId} kpis={k} soloLectura={terminado} showToast={showToast} />}
+
+      <Seccion titulo="En el período" icono={CalendarRange}>
+        <FlujoPeriodo units={units} />
+      </Seccion>
 
       <Seccion titulo="Avance comercial" icono={TrendingUp}>
         <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">

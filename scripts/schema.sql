@@ -33,7 +33,9 @@ CREATE TABLE IF NOT EXISTS project_configs (
   duracion_cotizacion_dias INTEGER DEFAULT 10,                  -- DEPRECADO: reemplazado por dias_duracion_reserva
   max_cuotas INTEGER DEFAULT 36 NOT NULL,
   dias_duracion_reserva INTEGER DEFAULT 10 NOT NULL,            -- duración de la RESERVA (unidad congelada)
-  horas_solicitud_aprobacion_reserva INTEGER DEFAULT 72 NOT NULL
+  horas_solicitud_aprobacion_reserva INTEGER DEFAULT 72 NOT NULL,
+  meta_uf DOUBLE PRECISION,                                     -- meta de venta del proyecto (UF); null = sin meta
+  fecha_objetivo_venta TEXT                                     -- AAAA-MM-DD en que se espera terminar de vender
 );
 
 CREATE TABLE IF NOT EXISTS clients (

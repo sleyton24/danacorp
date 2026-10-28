@@ -184,3 +184,123 @@ export function calcularKpisGestion(
     morosas,
   };
 }
+
+// ── Metas del proyecto ────────────────────────────────────────────────────────
+
+export interface MetasProyecto {
+  metaUf: number | null;
+  fechaObjetivoVenta: string | null; // AAAA-MM-DD
+}
+
+export type EstadoMeta = 'sin-meta' | 'cumplida' | 'adelantado' | 'en-ritmo' | 'atrasado' | 'vencida';
+
+export interface AvanceMeta {
+  estado: EstadoMeta;
+  metaUf: number | null;
+  pctMetaUf: number | null;        // UF vendida / meta, 0..100+
+  ufFaltante: number | null;
+  mesesRestantes: number | null;   // hasta la fecha objetivo; null sin fecha
+  unidadesRestantes: number;       // deptos sin vender (disponibles + reservados)
+  velocidadRequerida: number | null;   // deptos/mes para llegar a la fecha
+  ufRequeridaMes: number | null;       // UF/mes para llegar a la meta en la fecha
+  fechaProyectadaFin: Date | null;     // al ritmo actual; null si velocidad 0
+}
+
+/** Margen bajo el cual "en ritmo" pasa a "atrasado": 10% bajo la velocidad requerida. */
+const TOLERANCIA_RITMO = 0.9;
+
+/** Meses (fraccionarios, base 30,44 días) entre hoy y la fecha objetivo. */
+function mesesHasta(fecha: Date, ahora: Date): number {
+  return (fecha.getTime() - ahora.getTime()) / (30.44 * 86_400_000);
+}
+
+/**
+ * Avance contra las metas. El ritmo se juzga en UNIDADES (velocidad real vs requerida para
+ * vender lo que queda antes de la fecha objetivo); la meta UF se informa como % logrado y
+ * UF/mes requeridas. Sin fecha objetivo no hay ritmo que juzgar: solo % de meta.
+ */
+export function calcularAvanceMeta(k: KpisGestion, metas: MetasProyecto, ahora: Date): AvanceMeta {
+  const c = k.comercial;
+  const unidadesRestantes = c.totalDeptos - c.vendidas;
+  const metaUf = metas.metaUf && metas.metaUf > 0 ? metas.metaUf : null;
+  const fecha = parseFechaFlexible(metas.fechaObjetivoVenta);
+  const mesesRestantes = fecha ? mesesHasta(fecha, ahora) : null;
+
+  const ufFaltante = metaUf !== null ? Math.max(0, metaUf - c.ufVendida) : null;
+  const fechaProyectadaFin = c.velocidadMensual > 0
+    ? new Date(ahora.getTime() + (unidadesRestantes / c.velocidadMensual) * 30.44 * 86_400_000)
+    : null;
+
+  const base = {
+    metaUf,
+    pctMetaUf: metaUf !== null ? Math.round((c.ufVendida / metaUf) * 1000) / 10 : null,
+    ufFaltante,
+    mesesRestantes,
+    unidadesRestantes,
+    fechaProyectadaFin: unidadesRestantes === 0 ? null : fechaProyectadaFin,
+  };
+
+  if (metaUf === null && !fecha) {
+    return { ...base, estado: 'sin-meta', velocidadRequerida: null, ufRequeridaMes: null };
+  }
+  const metaUfCumplida = metaUf !== null && c.ufVendida >= metaUf;
+  if (unidadesRestantes === 0 || (metaUfCumplida && !fecha)) {
+    return { ...base, estado: 'cumplida', velocidadRequerida: 0, ufRequeridaMes: 0 };
+  }
+  if (mesesRestantes === null) {
+    // Meta UF sin fecha: no hay ritmo requerido que comparar.
+    return { ...base, estado: 'sin-meta', velocidadRequerida: null, ufRequeridaMes: null };
+  }
+  if (mesesRestantes <= 0) {
+    return { ...base, estado: metaUfCumplida ? 'cumplida' : 'vencida', velocidadRequerida: null, ufRequeridaMes: null };
+  }
+
+  const velocidadRequerida = unidadesRestantes / mesesRestantes;
+  const ufRequeridaMes = ufFaltante !== null ? ufFaltante / mesesRestantes : null;
+  const ratio = c.velocidadMensual / velocidadRequerida;
+  const estado: EstadoMeta = metaUfCumplida ? 'cumplida'
+    : ratio >= 1.1 ? 'adelantado'
+    : ratio >= TOLERANCIA_RITMO ? 'en-ritmo'
+    : 'atrasado';
+  return { ...base, estado, velocidadRequerida, ufRequeridaMes };
+}
+
+// ── Flujo en un período ───────────────────────────────────────────────────────
+
+export interface FlujoPeriodo {
+  promesas: number;
+  ufPromesas: number;
+  escrituras: number;
+  ufEscrituras: number;
+  recaudado: number; // cuotas pagadas con fecha de pago (real, o la programada) en la ventana
+}
+
+const dentro = (f: Date | null, v: [Date, Date]) => f !== null && f >= v[0] && f < v[1];
+
+/**
+ * Lo que pasó DENTRO de la ventana [desde, hasta): promesas firmadas, escrituras y
+ * recaudación. Usa las fechas de hito de los departamentos (no el estado actual): una
+ * promesa de marzo que hoy está escriturada cuenta como promesa de marzo.
+ */
+export function calcularFlujoPeriodo(units: RealEstateUnit[], ventana: [Date, Date]): FlujoPeriodo {
+  const deptos = units.filter(u => u.type === 'Departamento');
+  const vendidos = deptos.filter(u => esComprometido(u.estado));
+  const promesas = vendidos.filter(u => dentro(parseFechaFlexible(u.fechaPromesa) ?? parseFechaFlexible(u.fechaEscritura), ventana));
+  const escrituras = deptos.filter(u => esEscriturado(u.estado) && dentro(parseFechaFlexible(u.fechaEscritura), ventana));
+
+  let recaudado = 0;
+  for (const u of units) {
+    for (const p of u.planPagos ?? []) {
+      if (!p || p.status !== 'Pagado') continue;
+      const f = parseFechaFlexible(p.fechaPagoReal) ?? parseFechaFlexible(p.date);
+      if (!dentro(f, ventana)) continue;
+      const m = parsearMonto(p.amount);
+      if (m !== null) recaudado += m;
+    }
+  }
+  return {
+    promesas: promesas.length, ufPromesas: sumarUF(promesas),
+    escrituras: escrituras.length, ufEscrituras: sumarUF(escrituras),
+    recaudado,
+  };
+}

@@ -280,6 +280,9 @@ export interface ProjectConfig {
   duracionReservaDias?: number;
   maxCuotas?: number;
   horasSolicitudAprobacionReserva?: number; // plazo (h) para aprobar la solicitud de reserva; default 72
+  // Metas comerciales (Gestión del Proyecto). Se guardan con PUT /api/projects/:id/metas.
+  metaUf?: number | null;
+  fechaObjetivoVenta?: string | null; // AAAA-MM-DD
 }
 
 export interface DiscountRequestRecord {
