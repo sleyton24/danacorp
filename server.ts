@@ -862,20 +862,56 @@ const desdeNombreProyectoEnQuery = (campo = 'project_name'): ResolverProyecto =>
     return row?.id ?? null;
   };
 
-async function auditProjectAccess(req: express.Request, projectId: string | null | undefined, context: string) {
-  if (!projectId) return;
+/**
+ * Bloqueo por proyecto asignado. Apagado por defecto: mientras ENFORCE_PROJECT_ACCESS no
+ * sea 'true' solo se audita ("habria sido bloqueado"), igual que antes. Se lee en cada
+ * llamada (no al arrancar) para que los tests puedan activarlo y desactivarlo.
+ *
+ * Antes de encenderlo en producción: revisar en la Bitácora las entradas 'Project access
+ * audit' — un usuario no-Admin con assigned_project_ids = [] pierde acceso a TODO.
+ */
+const accesoPorProyectoActivo = () => process.env.ENFORCE_PROJECT_ACCESS === 'true';
+
+class AccesoProyectoDenegado extends Error {
+  constructor(public projectId: string, public reason: string) {
+    super(`Sin acceso al proyecto ${projectId} (${reason})`);
+  }
+}
+
+/** Usuario actual si NO puede acceder al proyecto (null si puede o no hay nada que evaluar). */
+async function usuarioSinAcceso(req: express.Request, projectId: string | null | undefined) {
+  if (!projectId) return null;
   const userId = (req as AuthenticatedRequest).userId;
-  if (!userId) return;
-
+  if (!userId) return null;
   const user = await getUserById(userId);
-  if (!user || canAccessProject(user, projectId)) return;
+  if (!user || canAccessProject(user, projectId)) return null;
+  return { user, reason: getProjectAccessDecision(user, projectId).reason };
+}
 
-  const decision = getProjectAccessDecision(user, projectId);
-  const description = `AUDIT: ${context} habria sido bloqueado para projectId=${projectId} (${decision.reason})`;
-  console.warn(`[project-access:audit] user=${user.email} role=${user.role} projectId=${projectId} context="${context}" reason=${decision.reason}`);
+async function registrarAccesoDenegado(
+  req: express.Request, user: NonNullable<Awaited<ReturnType<typeof getUserById>>>,
+  projectId: string, reason: string, context: string,
+) {
+  const description = accesoPorProyectoActivo()
+    ? `BLOQUEADO: ${context} para projectId=${projectId} (${reason})`
+    : `AUDIT: ${context} habria sido bloqueado para projectId=${projectId} (${reason})`;
+  console.warn(`[project-access:${accesoPorProyectoActivo() ? 'block' : 'audit'}] user=${user.email} role=${user.role} projectId=${projectId} context="${context}" reason=${reason}`);
   await createAuditLog(user.id, user.name, user.role, 'Project access audit', 'Project', projectId, description, req.ip);
 }
 
+/**
+ * Operación sobre UN proyecto. Con el bloqueo activo lanza AccesoProyectoDenegado, que el
+ * middleware de errores responde con 403. Tiene que llamarse ANTES de escribir y FUERA de
+ * cualquier try/catch que convierta errores en 500.
+ */
+async function auditProjectAccess(req: express.Request, projectId: string | null | undefined, context: string) {
+  const denegado = await usuarioSinAcceso(req, projectId);
+  if (!denegado) return;
+  await registrarAccesoDenegado(req, denegado.user, projectId as string, denegado.reason, context);
+  if (accesoPorProyectoActivo()) throw new AccesoProyectoDenegado(projectId as string, denegado.reason);
+}
+
+/** Operación sobre VARIOS proyectos (escrituras masivas): se rechaza completa si falta alguno. */
 async function auditProjectAccessForProjectIds(req: express.Request, projectIds: Array<string | null | undefined>, context: string) {
   const uniqueIds = [...new Set(projectIds.filter((id): id is string => typeof id === 'string' && id.length > 0))];
   for (const projectId of uniqueIds) {
@@ -883,9 +919,27 @@ async function auditProjectAccessForProjectIds(req: express.Request, projectIds:
   }
 }
 
-async function auditProjectAccessForRows(req: express.Request, rows: Array<Record<string, unknown>>, context: string) {
-  await auditProjectAccessForProjectIds(req, rows.map(r => (r.project_id ?? r.projectId) as string | undefined), context);
+/**
+ * Listados: no se rechaza la respuesta entera (la app pide todas las unidades/clientes de
+ * una vez), se filtran las filas de proyectos sin acceso. Con el bloqueo apagado devuelve
+ * las filas tal cual y solo audita.
+ */
+async function filtrarPorAccesoProyecto<T>(
+  req: express.Request, rows: T[], proyectoDe: (row: T) => unknown, context: string,
+): Promise<T[]> {
+  const ids = [...new Set(rows.map(proyectoDe).filter((id): id is string => typeof id === 'string' && id.length > 0))];
+  const sinAcceso = new Set<string>();
+  for (const projectId of ids) {
+    const denegado = await usuarioSinAcceso(req, projectId);
+    if (!denegado) continue;
+    sinAcceso.add(projectId);
+    await registrarAccesoDenegado(req, denegado.user, projectId, denegado.reason, context);
+  }
+  if (!accesoPorProyectoActivo() || sinAcceso.size === 0) return rows;
+  return rows.filter(r => !sinAcceso.has(proyectoDe(r) as string));
 }
+
+const proyectoDeFila = (r: Record<string, unknown>) => r.project_id ?? r.projectId;
 
 // Los errores de los handlers async los captura `express-async-errors` (importado
 // arriba) y los enruta al middleware de errores global definido al final del archivo.
@@ -1251,8 +1305,8 @@ app.get('/api/quotation-drafts', requireAuth, async (req, res) => {
     }
   }
 
-  await auditProjectAccessForRows(req, rows, 'GET /api/quotation-drafts');
-  res.json(rows.map(r => ({
+  const visibles = await filtrarPorAccesoProyecto(req, rows, proyectoDeFila, 'GET /api/quotation-drafts');
+  res.json(visibles.map(r => ({
     ...r,
     clienteNombre: r.cliente_nombre,
     clienteRut: r.cliente_rut,
@@ -1283,6 +1337,8 @@ app.post('/api/quotation-drafts/:id/generate', requireAuth, bloquearSiTerminado(
   const { id } = req.params;
   const { vendedorId } = req.body as { vendedorId?: string };
   const now = new Date().toISOString();
+  // Antes de la transacción y fuera del try: el catch de abajo convertiría el 403 en 500.
+  await auditProjectAccess(req, await desdeTabla('quotation_drafts')(req), 'POST /api/quotation-drafts/:id/generate');
 
   try {
     const draft = await withTx(async (tx) => {
@@ -1344,7 +1400,6 @@ app.post('/api/quotation-drafts/:id/generate', requireAuth, bloquearSiTerminado(
     });
 
     const genUser = await getUserById(userId);
-    await auditProjectAccess(req, draft.project_id, 'POST /api/quotation-drafts/:id/generate');
     const parsedDataForAudit = (() => { try { return JSON.parse(draft.data || '{}') as { selectedUnits?: Array<{ numero: string }> }; } catch { return {}; } })();
     const unidadesStr = parsedDataForAudit.selectedUnits?.map(u => u.numero).join(', ') || 'sin unidades';
     createAuditLog(userId, genUser?.name || '', genUser?.role || '', 'Cotización generada', 'Quotation', id,
@@ -1431,8 +1486,8 @@ app.get('/api/payment-plans', requireAuth, async (req, res) => {
     const rows = await db.prepare(
       `${SELECT} WHERE quotation_id = ? ORDER BY created_at ASC`
     ).all(quotationId) as Array<Record<string, unknown>>;
-    await auditProjectAccessForRows(req, rows, 'GET /api/payment-plans');
-    res.json(rows.map(mapRow));
+    const visibles = await filtrarPorAccesoProyecto(req, rows, proyectoDeFila, 'GET /api/payment-plans');
+    res.json(visibles.map(mapRow));
     return;
   }
 
@@ -1451,8 +1506,8 @@ app.get('/api/payment-plans', requireAuth, async (req, res) => {
     `${SELECT} WHERE ${conditions.join(' AND ')} ORDER BY created_at DESC`
   ).all(...params) as Array<Record<string, unknown>>;
 
-  await auditProjectAccessForRows(req, rows, 'GET /api/payment-plans');
-  res.json(rows.map(mapRow));
+  const visibles = await filtrarPorAccesoProyecto(req, rows, proyectoDeFila, 'GET /api/payment-plans');
+  res.json(visibles.map(mapRow));
 });
 
 // Revalida el estado real de los descuentos solicitados para las unidades de un
@@ -2094,8 +2149,8 @@ app.get('/api/projects', requireAuth, async (req, res) => {
     LEFT JOIN project_configs pc ON pc.project_id = p.id
     ORDER BY p.archivado ASC, p.created_at DESC
   `).all() as Array<Record<string, unknown>>;
-  await auditProjectAccessForProjectIds(req, rows.map(r => r.id as string | undefined), 'GET /api/projects');
-  res.json(rows.map(r => ({
+  const visibles = await filtrarPorAccesoProyecto(req, rows, r => r.id, 'GET /api/projects');
+  res.json(visibles.map(r => ({
     id: r.id,
     nombre: r.nombre,
     fechaCreacion: r.fecha_creacion,
@@ -2370,8 +2425,8 @@ app.get('/api/clients', requireAuth, async (req, res) => {
   sql += ' ORDER BY created_at DESC';
 
   const rows = await db.prepare(sql).all(...params) as Array<Record<string, unknown>>;
-  await auditProjectAccessForRows(req, rows, 'GET /api/clients');
-  res.json(rows.map(r => ({
+  const visibles = await filtrarPorAccesoProyecto(req, rows, proyectoDeFila, 'GET /api/clients');
+  res.json(visibles.map(r => ({
     id: r.id,
     projectId: r.project_id,
     tipoPersona: r.tipo_persona,
@@ -2622,8 +2677,8 @@ app.get('/api/units', requireAuth, async (req, res) => {
     sql += ' ORDER BY numero ASC';
     rows = await db.prepare(sql).all(...params) as Array<Record<string, unknown>>;
   }
-  await auditProjectAccessForRows(req, rows, 'GET /api/units');
-  res.json(rows.map(r => ({
+  const visibles = await filtrarPorAccesoProyecto(req, rows, proyectoDeFila, 'GET /api/units');
+  res.json(visibles.map(r => ({
     id: r.id,
     projectId: r.project_id,
     numero: r.numero,
@@ -2718,8 +2773,8 @@ app.get('/api/units/:id/price-history', requireAuth, async (req, res) => {
   const rows = await db.prepare(
     'SELECT * FROM price_history WHERE unit_id = ? ORDER BY created_at DESC'
   ).all(req.params.id) as Array<Record<string, unknown>>;
-  await auditProjectAccessForRows(req, rows, 'GET /api/units/:id/price-history');
-  res.json(rows.map(r => ({
+  const visibles = await filtrarPorAccesoProyecto(req, rows, proyectoDeFila, 'GET /api/units/:id/price-history');
+  res.json(visibles.map(r => ({
     id: r.id,
     unitId: r.unit_id,
     projectId: r.project_id,
@@ -2756,6 +2811,14 @@ app.post('/api/units/bulk-price-update', requireAuth, requireRole('Admin', 'Supe
     return;
   }
 
+  // Acceso por proyecto ANTES de la transacción: un lote que toca un proyecto no asignado
+  // se rechaza completo, sin aplicar ningún precio.
+  const idsValidos = unitIds.filter((x): x is string => typeof x === 'string' && x.length > 0);
+  const proyectosDelLote = idsValidos.length === 0 ? [] : await db.prepare(
+    `SELECT DISTINCT project_id FROM units WHERE id IN (${idsValidos.map(() => '?').join(',')})`,
+  ).all(...idsValidos) as Array<{ project_id: string }>;
+  await auditProjectAccessForProjectIds(req, proyectosDelLote.map(r => r.project_id), 'POST /api/units/bulk-price-update');
+
   const userName = (await getUserById(userId))?.name || '';
   const now = new Date().toISOString();
   const errors: Array<{ unitId: string; error: string }> = [];
@@ -2791,7 +2854,6 @@ app.post('/api/units/bulk-price-update', requireAuth, requireRole('Admin', 'Supe
   });
 
   const updated = historyEntries.length;
-  await auditProjectAccessForProjectIds(req, historyEntries.map(e => e.projectId), 'POST /api/units/bulk-price-update');
   for (const e of historyEntries) {
     createAuditLog(userId, userName, userRole, 'Ajuste masivo precio', 'Unit', e.unitId,
       `Precio lista: ${e.anterior} → ${e.nuevo} UF (${e.pct > 0 ? '+' : ''}${e.pct}%)${motivo ? ` — ${motivo}` : ''}`);
@@ -3128,9 +3190,11 @@ app.patch('/api/units/:id/assign', requireAuth, requireRole('Admin', 'JefeSala',
   const userName = (await getUserById(userId))?.name || '';
   const now = new Date().toISOString();
   await ensureApprovalsTable(); // Bloque D: garantizar tabla antes de la transacción
+  // Antes de la transacción y fuera del try: el catch de abajo convertiría el 403 en 500.
+  await auditProjectAccess(req, await desdeTabla('units')(req), 'PATCH /api/units/:id/assign');
 
   try {
-    const { numero, type, clienteNombre, clienteRut, projectId, reservaApprovalId } = await withTx(async (tx) => {
+    const { numero, type, clienteNombre, clienteRut, reservaApprovalId } = await withTx(async (tx) => {
       const unit = await tx.prepare(
         'SELECT id, estado, cliente_id, project_id, numero, type, historial_ocupacion FROM units WHERE id = ?'
       ).get(id) as { id: string; estado: string; cliente_id: string | null; project_id: string; numero: string; type: string; historial_ocupacion: string } | undefined;
@@ -3203,7 +3267,6 @@ app.patch('/api/units/:id/assign', requireAuth, requireRole('Admin', 'JefeSala',
 
       return { numero: unit.numero, type: unit.type, clienteNombre, clienteRut, projectId: unit.project_id, reservaApprovalId };
     });
-    await auditProjectAccess(req, projectId, 'PATCH /api/units/:id/assign');
     createAuditLog(userId, userName, userRole, 'Asignación', 'Unit', id, `${type} ${numero} asignada a ${clienteNombre} (RUT: ${clienteRut}) por ${userName}`);
     createNotification({ paraRol: 'JefeSala', titulo: 'Unidad reservada', mensaje: `${userName} reservó ${type} ${numero} para ${clienteNombre}`, tipo: 'info', linkView: 'inventory', relatedId: id });
     if (reservaApprovalId) notificarReservaPendiente({ approvalId: reservaApprovalId, userName, tipo: type, numero, clienteNombre });
@@ -3422,6 +3485,10 @@ if (fs.existsSync(DIST_DIR)) {
 // Error handler global (4 argumentos). Captura lo que propaga asyncHandler y
 // cualquier throw síncrono. Responde 500 genérico SIN filtrar el stack al cliente.
 app.use((err: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+  if (err instanceof AccesoProyectoDenegado) {
+    if (!res.headersSent) res.status(403).json({ error: 'No tienes acceso a este proyecto', codigo: 'SIN_ACCESO_PROYECTO', projectId: err.projectId });
+    return;
+  }
   console.error('[ERROR no controlado]', err);
   if (res.headersSent) return;
   res.status(500).json({ error: 'Error interno del servidor' });
