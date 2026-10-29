@@ -205,7 +205,8 @@ export const ProjectCreationWizard: React.FC<ProjectCreationWizardProps> = ({ on
         const jsonData = XLSX.utils.sheet_to_json(sheet);
         
         if (jsonData.length === 0) {
-            setValidationErrors([{ row: 0, col: 'General', message: 'Archivo vacío.' }]);
+            setParsedUnits([]);
+            setValidationErrors([{ row: 0, col: 'General', message: `La primera hoja ("${sheetName}") no tiene filas de datos bajo los encabezados.` }]);
             return;
         }
 
@@ -215,7 +216,8 @@ export const ProjectCreationWizard: React.FC<ProjectCreationWizardProps> = ({ on
         setColumnErrors(colErrors);
       } catch (error) {
         console.error(error);
-        setValidationErrors([{ row: 0, col: 'General', message: 'Error al leer Excel.' }]);
+        setParsedUnits([]);
+        setValidationErrors([{ row: 0, col: 'General', message: 'No se pudo leer el Excel (¿está dañado o protegido con contraseña?).' }]);
       }
     };
     reader.readAsArrayBuffer(file);
@@ -227,8 +229,10 @@ export const ProjectCreationWizard: React.FC<ProjectCreationWizardProps> = ({ on
     e.preventDefault();
     setIsDragging(false);
     const file = e.dataTransfer.files[0];
-    if (file && (file.name.endsWith('.xlsx') || file.name.endsWith('.xls'))) {
+    if (file && /\.xlsx?$/i.test(file.name)) {
         processFile(file);
+    } else if (file) {
+        setValidationErrors([{ row: 0, col: 'General', message: `"${file.name}" no es un Excel (.xlsx o .xls).` }]);
     }
   };
 
@@ -364,6 +368,26 @@ export const ProjectCreationWizard: React.FC<ProjectCreationWizardProps> = ({ on
                </button>
             </div>
 
+            {/* Sin este panel el botón "Finalizar" quedaba deshabilitado sin decir por qué. */}
+            {validationErrors.length > 0 && (
+                <div className="bg-red-50 border border-red-200 rounded-xl p-4">
+                    <div className="flex items-center gap-2 text-red-800 font-bold mb-2">
+                        <AlertTriangle className="w-5 h-5" />
+                        {validationErrors.length === 1 ? 'Hay 1 error en el archivo' : `Hay ${validationErrors.length} errores en el archivo`}. Corrígelos en el Excel y vuelve a subirlo.
+                    </div>
+                    <ul className="text-sm text-red-700 space-y-1 max-h-48 overflow-y-auto">
+                        {validationErrors.map((err, i) => (
+                            <li key={i} className="flex items-start gap-2">
+                                <AlertCircle className="w-4 h-4 mt-0.5 shrink-0" />
+                                {err.col === 'General'
+                                    ? err.message
+                                    : `Fila ${err.row + 2} (unidad ${parsedUnits[err.row]?.numero ?? '?'}) — ${err.col}: ${err.message}`}
+                            </li>
+                        ))}
+                    </ul>
+                </div>
+            )}
+
             {!parsedUnits.length ? (
                 <div 
                     onDragOver={handleDragOver}
@@ -372,7 +396,7 @@ export const ProjectCreationWizard: React.FC<ProjectCreationWizardProps> = ({ on
                     onClick={() => fileInputRef.current?.click()}
                     className={`border-3 border-dashed rounded-2xl p-12 transition-all cursor-pointer flex flex-col items-center justify-center gap-4 min-h-[300px] ${isDragging ? 'border-blue-500 bg-blue-50' : 'border-gray-300 bg-white hover:border-blue-400'}`}
                 >
-                    <input type="file" ref={fileInputRef} onChange={(e) => { const file = e.target.files?.[0]; if(file) processFile(file); }} className="hidden" accept=".xlsx, .xls" />
+                    <input type="file" ref={fileInputRef} onChange={(e) => { const file = e.target.files?.[0]; if(file) processFile(file); e.target.value = ''; }} className="hidden" accept=".xlsx, .xls" />
                     <Upload className="w-12 h-12 text-blue-600 mb-2" />
                     <div className="text-center">
                         <p className="text-xl font-semibold text-gray-800">Sube tu archivo Excel aquí</p>
@@ -383,7 +407,7 @@ export const ProjectCreationWizard: React.FC<ProjectCreationWizardProps> = ({ on
                 <div className="animate-in fade-in">
                     <div className="flex justify-between items-center mb-4">
                         <h3 className="font-bold text-gray-800">Vista Previa de Carga</h3>
-                        <button onClick={() => { setParsedUnits([]); setValidationErrors([]); setFileName(null); }} className="text-gray-500 hover:text-red-600 text-sm font-medium flex items-center gap-1">
+                        <button onClick={() => { setParsedUnits([]); setValidationErrors([]); setColumnErrors({}); setFileName(null); }} className="text-gray-500 hover:text-red-600 text-sm font-medium flex items-center gap-1">
                             <X className="w-4 h-4" /> Cambiar Archivo
                         </button>
                     </div>
@@ -399,11 +423,11 @@ export const ProjectCreationWizard: React.FC<ProjectCreationWizardProps> = ({ on
                             </thead>
                             <tbody className="divide-y divide-gray-50">
                                 {parsedUnits.map((row, i) => (
-                                    <tr key={i} className="hover:bg-gray-50">
+                                    <tr key={i} className={validationErrors.some(e => e.row === i) ? 'bg-red-50' : 'hover:bg-gray-50'}>
                                         <td className="px-4 py-2 text-gray-400 text-xs">{i + 1}</td>
-                                        <td className="px-4 py-2 font-bold text-gray-900">{row.numero}</td>
+                                        <td className={`px-4 py-2 font-bold ${getCellError(i, 'Numero de Unidad') ? 'text-red-600' : 'text-gray-900'}`}>{row.numero}</td>
                                         <td className="px-4 py-2 text-gray-600">{row.type}</td>
-                                        <td className="px-4 py-2 font-mono text-blue-600">{row.precioLista}</td>
+                                        <td className={`px-4 py-2 font-mono ${getCellError(i, 'Precio Lista (UF)') ? 'text-red-600 font-bold' : 'text-blue-600'}`} title={getCellError(i, 'Precio Lista (UF)')?.message}>{getCellError(i, 'Precio Lista (UF)') ? 'Falta' : row.precioLista}</td>
                                         <td className="px-4 py-2 text-gray-600 font-medium">{row.superficie ? `${row.superficie} m²` : '-'}</td>
                                         <td className="px-4 py-2 text-gray-600 font-medium">{row.terraza ? `${row.terraza} m²` : '-'}</td>
                                         <td className="px-4 py-2">

@@ -4,7 +4,7 @@ import type { AppView } from '../src/utils/viewAccess';
 
 const ROLES = ['Admin', 'Supervisor', 'JefeSala', 'Ventas', 'Lectura'] as const;
 const VIEWS: AppView[] = [
-  'clients', 'inventory', 'prices', 'create_project', 'manage_projects', 'summary', 'settings',
+  'clients', 'inventory', 'prices', 'manage_projects', 'summary', 'settings',
   'audit', 'profile_admin', 'quoter', 'notifications', 'downloads', 'approvals', 'performance',
 ];
 

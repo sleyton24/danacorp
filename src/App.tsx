@@ -8,7 +8,6 @@ import { ClientList } from './components/ClientList';
 import { UnitList } from './components/UnitList';
 import { UnitDetail } from './components/UnitDetail';
 import { PriceManager } from './components/PriceManager';
-import { ProjectCreationWizard } from './components/ProjectCreationWizard';
 import { SummaryDashboard } from './components/SummaryDashboard';
 import { SettingsPanel } from './components/SettingsPanel';
 import { NotificationsView } from './components/NotificationsView';
@@ -1058,13 +1057,13 @@ const App: React.FC = () => {
               showToast={showToast}
             />}
             {renderView === 'prices' && <PriceManager units={currentProjectUnits} onUpdateUnit={handleUpdateUnit} currentUser={currentUser} onRefreshUnits={refreshUnits} proyectoTerminado={proyectoTerminado} />}
-            {renderView === 'create_project' && <ProjectCreationWizard onSave={handleCreateProject} onCancel={() => setCurrentView('summary')} />}
             {renderView === 'manage_projects' && (
               <React.Suspense fallback={<LazyFallback />}>
                 <ProjectAdministration
                   projects={projects}
                   currentProjectId={currentProjectId}
                   onRefresh={refreshProjectsAndData}
+                  onCreateProject={handleCreateProject}
                   showToast={showToast}
                 />
               </React.Suspense>

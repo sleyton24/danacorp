@@ -1,12 +1,17 @@
 import React, { useState } from 'react';
-import { Project } from '../types';
-import { Lock, Unlock, Trash2, AlertTriangle, X, Building, Users, Loader2 } from 'lucide-react';
+import { Project, RealEstateUnit } from '../types';
+import { Lock, Unlock, Trash2, AlertTriangle, X, Building, Users, Loader2, PlusCircle, ArrowLeft } from 'lucide-react';
+
+// Trae SheetJS (carga masiva): se baja solo al abrir la creación, no al administrar.
+const ProjectCreationWizard = React.lazy(() =>
+  import('./ProjectCreationWizard').then(m => ({ default: m.ProjectCreationWizard })));
 
 interface ProjectAdministrationProps {
   projects: Project[];
   currentProjectId: string | null;
   /** Refresca proyectos/unidades/clientes desde el servidor tras archivar o eliminar. */
   onRefresh: () => Promise<void> | void;
+  onCreateProject: (project: Project, units: RealEstateUnit[]) => void;
   showToast?: (message: string, type?: 'success' | 'error' | 'warning') => void;
 }
 
@@ -14,8 +19,11 @@ export const ProjectAdministration: React.FC<ProjectAdministrationProps> = ({
   projects,
   currentProjectId,
   onRefresh,
+  onCreateProject,
   showToast,
 }) => {
+  // Sin proyectos no hay nada que administrar: se abre directo la creación.
+  const [creando, setCreando] = useState(projects.length === 0);
   const [busyId, setBusyId] = useState<string | null>(null);
   // Proyecto en confirmación de borrado + texto tipeado por el usuario.
   const [deleting, setDeleting] = useState<Project | null>(null);
@@ -130,14 +138,39 @@ export const ProjectAdministration: React.FC<ProjectAdministrationProps> = ({
     );
   };
 
+  if (creando) {
+    return (
+      <div className="animate-fade-in">
+        {projects.length > 0 && (
+          <div className="max-w-5xl mx-auto px-4 pt-6">
+            <button onClick={() => setCreando(false)} className="text-sm font-medium text-gray-600 dark:text-gray-300 hover:text-blue-600 flex items-center gap-2">
+              <ArrowLeft className="w-4 h-4" /> Volver a Administrar proyectos
+            </button>
+          </div>
+        )}
+        <React.Suspense fallback={<div className="flex justify-center py-16"><Loader2 className="w-6 h-6 animate-spin text-gray-400" /></div>}>
+          <ProjectCreationWizard onSave={onCreateProject} onCancel={() => setCreando(false)} />
+        </React.Suspense>
+      </div>
+    );
+  }
+
   return (
     <div className="max-w-4xl mx-auto py-8 px-4 animate-fade-in">
-      <div className="mb-6">
-        <h2 className="text-2xl font-bold text-gray-900 dark:text-white">Administrar proyectos</h2>
-        <p className="text-sm text-gray-500 mt-1">
-          Terminar deja el proyecto en solo lectura: se sigue consultando y se pueden descargar sus reportes, pero no admite cambios. Es reversible.
-          Eliminar borra el proyecto y todo lo que contiene, de forma permanente.
-        </p>
+      <div className="mb-6 flex flex-col sm:flex-row sm:items-start gap-4">
+        <div className="flex-1">
+          <h2 className="text-2xl font-bold text-gray-900 dark:text-white">Administrar proyectos</h2>
+          <p className="text-sm text-gray-500 mt-1">
+            Terminar deja el proyecto en solo lectura: se sigue consultando y se pueden descargar sus reportes, pero no admite cambios. Es reversible.
+            Eliminar borra el proyecto y todo lo que contiene, de forma permanente.
+          </p>
+        </div>
+        <button
+          onClick={() => setCreando(true)}
+          className="shrink-0 px-4 py-2.5 bg-blue-600 text-white text-sm font-bold rounded-xl hover:bg-blue-700 transition-colors flex items-center justify-center gap-2"
+        >
+          <PlusCircle className="w-4 h-4" /> Nuevo proyecto
+        </button>
       </div>
 
       <div className="bg-white dark:bg-gray-800 rounded-2xl shadow-sm border border-gray-200 dark:border-gray-700 overflow-hidden mb-6">

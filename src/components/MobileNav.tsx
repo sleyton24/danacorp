@@ -100,7 +100,7 @@ export const MobileNav: React.FC<MobileNavProps> = ({
               <select
                 aria-label="Proyecto actual"
                 value={currentProjectId || ''}
-                onChange={(e) => e.target.value === 'NEW' ? go('create_project') : onSelectProject(e.target.value)}
+                onChange={(e) => onSelectProject(e.target.value)}
                 className="w-full appearance-none bg-gray-50 border border-gray-200 text-gray-800 text-sm font-bold rounded-xl pl-3 pr-8 min-h-[44px] outline-none"
               >
                 {proyectosActivos.length > 0 && (
@@ -113,13 +113,12 @@ export const MobileNav: React.FC<MobileNavProps> = ({
                     {proyectosTerminados.map(p => <option key={p.id} value={p.id}>{p.nombre}</option>)}
                   </optgroup>
                 )}
-                {currentUser.role === 'Admin' && <option value="NEW">+ Nuevo proyecto</option>}
               </select>
               <ChevronDown className="absolute right-2.5 top-1/2 -translate-y-1/2 w-4 h-4 text-gray-400 pointer-events-none" />
             </div>
           ) : currentUser.role === 'Admin' ? (
             <button
-              onClick={() => go('create_project')}
+              onClick={() => go('manage_projects')}
               className="flex-1 min-h-[44px] bg-blue-600 text-white text-sm font-bold rounded-xl px-3 flex items-center justify-center gap-2"
             >
               <PlusCircle className="w-4 h-4" /> Crear proyecto

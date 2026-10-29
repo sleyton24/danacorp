@@ -73,7 +73,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
           <div className="relative group">
             <select
               value={currentProjectId || ''}
-              onChange={(e) => e.target.value === 'NEW' ? onChangeView('create_project') : onSelectProject(e.target.value)}
+              onChange={(e) => onSelectProject(e.target.value)}
               className="w-full appearance-none bg-gray-50 dark:bg-gray-700 border border-gray-200 dark:border-gray-600 text-gray-800 dark:text-white text-sm font-bold rounded-lg pl-3 pr-8 py-2.5 outline-none cursor-pointer"
             >
               {proyectosActivos.length > 0 && (
@@ -86,14 +86,12 @@ export const Sidebar: React.FC<SidebarProps> = ({
                   {proyectosTerminados.map(p => <option key={p.id} value={p.id}>{p.nombre}</option>)}
                 </optgroup>
               )}
-              <option disabled>──────────</option>
-              {currentUser.role === 'Admin' && <option value="NEW">+ Nuevo proyecto</option>}
             </select>
             <ChevronDown className="absolute right-3 top-1/2 -translate-y-1/2 w-4 h-4 text-gray-400 pointer-events-none" />
           </div>
         ) : (
            currentUser.role === 'Admin' && (
-             <button onClick={() => onChangeView('create_project')} className="w-full bg-blue-600 text-white text-sm font-medium rounded-lg px-3 py-2.5 flex items-center justify-center gap-2 hover:bg-blue-700 transition-colors">
+             <button onClick={() => onChangeView('manage_projects')} className="w-full bg-blue-600 text-white text-sm font-medium rounded-lg px-3 py-2.5 flex items-center justify-center gap-2 hover:bg-blue-700 transition-colors">
                <PlusCircle className="w-4 h-4" /> Crear proyecto
              </button>
            )
