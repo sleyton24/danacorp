@@ -112,7 +112,7 @@ export function parsearPlantillaModelos(jsonData: any[]): { units: RealEstateUni
     const observations = row['Atributo'] || (unitType !== 'Departamento' ? 'Sin atributo' : '');
 
     units.push({
-      id: `new-${index}`,
+      id: crypto.randomUUID(),
       projectId: tempId,
       type: unitType,
       numero: String(numero || 'ERROR'),
