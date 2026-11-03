@@ -42,6 +42,8 @@ interface ApprovalRow {
 
 interface ApprovalsViewProps {
   currentUser: User;
+  /** Se llama tras resolver una reserva/reasignación: la unidad cambió en el backend. */
+  onUnidadesCambiadas?: () => void;
 }
 
 type FilterType = 'pending' | 'approved' | 'rejected' | 'all';
@@ -49,13 +51,14 @@ type FilterType = 'pending' | 'approved' | 'rejected' | 'all';
 const formatUF = formatUFShared;
 const formatDate = (s: string | null) => s ? new Date(s).toLocaleString('es-CL', { dateStyle: 'short', timeStyle: 'short' }) : '—';
 
-export const ApprovalsView: React.FC<ApprovalsViewProps> = ({ currentUser }) => {
+export const ApprovalsView: React.FC<ApprovalsViewProps> = ({ currentUser, onUnidadesCambiadas }) => {
   const [requests, setRequests] = useState<DiscountRow[]>([]);
   const [loading, setLoading] = useState(true);
   const [filter, setFilter] = useState<FilterType>('pending');
   const [rejectModal, setRejectModal] = useState<{ id: string; unitNumero: string } | null>(null);
   const [rejectMotivo, setRejectMotivo] = useState('');
   const [processing, setProcessing] = useState<string | null>(null);
+  const [resolveError, setResolveError] = useState<string | null>(null);
 
   const token = () => localStorage.getItem('dw_token');
 
@@ -88,9 +91,19 @@ export const ApprovalsView: React.FC<ApprovalsViewProps> = ({ currentUser }) => 
         setRequests(prev => prev.map(r =>
           r.id === id ? { ...r, estado: data.estado as DiscountRow['estado'] } : r,
         ));
+        onUnidadesCambiadas?.(); // un descuento de Unit Detail aprobado cambia el precio de la unidad
+      } else {
+        await mostrarErrorYRecargar(res, 'aprobar');
       }
-    } catch { /* silencioso */ }
+    } catch { setResolveError('No se pudo conectar con el servidor.'); }
     finally { setProcessing(null); }
+  };
+
+  const mostrarErrorYRecargar = async (res: Response, accion: string) => {
+    let msg = `No se pudo ${accion} la solicitud (HTTP ${res.status}).`;
+    try { const b = await res.json() as { error?: string }; if (b?.error) msg = b.error; } catch { /* sin JSON */ }
+    setResolveError(msg);
+    void fetchRequests();
   };
 
   const handleReject = async () => {
@@ -108,10 +121,13 @@ export const ApprovalsView: React.FC<ApprovalsViewProps> = ({ currentUser }) => 
         setRequests(prev => prev.map(r =>
           r.id === rejectModal.id ? { ...r, estado: 'Rechazado', rechazo_motivo: rejectMotivo } : r,
         ));
-        setRejectModal(null);
-        setRejectMotivo('');
+        onUnidadesCambiadas?.();
+      } else {
+        await mostrarErrorYRecargar(res, 'rechazar');
       }
-    } catch { /* silencioso */ }
+      setRejectModal(null);
+      setRejectMotivo('');
+    } catch { setResolveError('No se pudo conectar con el servidor.'); }
     finally { setProcessing(null); }
   };
 
@@ -136,34 +152,52 @@ export const ApprovalsView: React.FC<ApprovalsViewProps> = ({ currentUser }) => 
 
   useEffect(() => { fetchCrono(); }, [fetchCrono]);
 
+  // Pestaña Reservas: reservas pendientes de aprobación + solicitudes de reasignación.
   const fetchReservas = useCallback(async () => {
     const t = token();
     if (!t || !isAdminOrSup) return;
     setReservaLoading(true);
     try {
-      const res = await fetch('/api/approval-requests?tipo=reserva', { headers: { Authorization: `Bearer ${t}` } });
-      if (res.ok) setReservaReqs(await res.json() as ApprovalRow[]);
+      const resps = await Promise.all(['reserva', 'reasignacion'].map(tipo =>
+        fetch(`/api/approval-requests?tipo=${tipo}`, { headers: { Authorization: `Bearer ${t}` } })));
+      const filas: ApprovalRow[] = [];
+      for (const r of resps) if (r.ok) filas.push(...await r.json() as ApprovalRow[]);
+      filas.sort((a, b) => new Date(b.solicitado_at).getTime() - new Date(a.solicitado_at).getTime());
+      setReservaReqs(filas);
     } catch { /* silencioso */ }
     finally { setReservaLoading(false); }
   }, [isAdminOrSup]);
 
   useEffect(() => { fetchReservas(); }, [fetchReservas]);
 
-  // Resolver una solicitud genérica de approval_requests (cronograma o reserva).
+  // Resolver una solicitud genérica de approval_requests (cronograma, reserva o reasignación).
   // El backend aplica el efecto según tipo (p.ej. rechazar una reserva libera la unidad).
+  // Si la solicitud ya no aplica (409), el backend la cierra: se muestra el motivo y se
+  // recarga la lista para reflejar el estado real.
   const resolveApproval = async (
-    id: string, accion: 'aprobar' | 'rechazar',
+    row: ApprovalRow, accion: 'aprobar' | 'rechazar',
     setList: React.Dispatch<React.SetStateAction<ApprovalRow[]>>,
   ) => {
     const t = token();
     if (!t) return;
-    setProcessing(id);
+    setProcessing(row.id);
+    setResolveError(null);
     try {
-      const res = await fetch(`/api/approval-requests/${id}/${accion}`, {
+      const res = await fetch(`/api/approval-requests/${row.id}/${accion}`, {
         method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${t}` }, body: JSON.stringify({}),
       });
-      if (res.ok) setList(prev => prev.map(r => r.id === id ? { ...r, estado: accion === 'aprobar' ? 'aprobado' : 'rechazado' } : r));
-    } catch { /* silencioso */ }
+      if (res.ok) {
+        setList(prev => prev.map(r => r.id === row.id ? { ...r, estado: accion === 'aprobar' ? 'aprobado' : 'rechazado' } : r));
+      } else {
+        let msg = `No se pudo ${accion} la solicitud (HTTP ${res.status}).`;
+        try { const b = await res.json() as { error?: string }; if (b?.error) msg = b.error; } catch { /* sin JSON */ }
+        setResolveError(msg);
+        void (row.tipo === 'cronograma_pago' ? fetchCrono() : fetchReservas());
+      }
+      if (row.tipo !== 'cronograma_pago') onUnidadesCambiadas?.();
+    } catch {
+      setResolveError('No se pudo conectar con el servidor.');
+    }
     finally { setProcessing(null); }
   };
 
@@ -295,6 +329,14 @@ export const ApprovalsView: React.FC<ApprovalsViewProps> = ({ currentUser }) => 
               <span className={`ml-1 px-1.5 py-0.5 rounded-full text-[10px] ${mainTab === 'reservas' ? 'bg-white/20' : 'bg-red-100 text-red-600'}`}>{reservaReqs.filter(r => r.estado === 'pendiente').length}</span>
             )}
           </button>
+        </div>
+      )}
+
+      {resolveError && (
+        <div className="flex items-start gap-2 px-4 py-3 bg-red-50 border border-red-200 rounded-xl text-sm text-red-700">
+          <AlertTriangle className="w-4 h-4 mt-0.5 shrink-0" />
+          <span className="flex-1">{resolveError}</span>
+          <button onClick={() => setResolveError(null)} className="p-0.5 hover:bg-red-100 rounded" aria-label="Cerrar"><X className="w-4 h-4" /></button>
         </div>
       )}
 
@@ -447,11 +489,11 @@ export const ApprovalsView: React.FC<ApprovalsViewProps> = ({ currentUser }) => 
                       <td className="px-4 py-3">
                         {r.estado === 'pendiente' && (
                           <div className="flex gap-1.5">
-                            <button onClick={() => resolveApproval(r.id, 'aprobar', setCronoReqs)} disabled={processing === r.id}
+                            <button onClick={() => resolveApproval(r, 'aprobar', setCronoReqs)} disabled={processing === r.id}
                               className="flex items-center gap-1 px-3 py-1.5 bg-green-600 text-white text-xs font-bold rounded-lg hover:bg-green-700 disabled:opacity-50 transition-all">
                               {processing === r.id ? <RefreshCw className="w-3 h-3 animate-spin" /> : <Check className="w-3 h-3" />} Aprobar
                             </button>
-                            <button onClick={() => resolveApproval(r.id, 'rechazar', setCronoReqs)} disabled={processing === r.id}
+                            <button onClick={() => resolveApproval(r, 'rechazar', setCronoReqs)} disabled={processing === r.id}
                               className="flex items-center gap-1 px-3 py-1.5 bg-red-50 border border-red-200 text-red-600 text-xs font-bold rounded-lg hover:bg-red-100 disabled:opacity-50 transition-all">
                               <X className="w-3 h-3" /> Rechazar
                             </button>
@@ -486,7 +528,7 @@ export const ApprovalsView: React.FC<ApprovalsViewProps> = ({ currentUser }) => 
               <table className="min-w-full text-sm">
                 <thead className="bg-gray-50 border-b border-gray-100">
                   <tr>
-                    {['Solicitante', 'Descripción', 'Fecha', 'Estado', 'Acciones'].map(h => (
+                    {['Tipo', 'Solicitante', 'Descripción', 'Fecha', 'Estado', 'Acciones'].map(h => (
                       <th key={h} className="px-4 py-3 text-left text-xs font-black text-gray-500 uppercase tracking-wide">{h}</th>
                     ))}
                   </tr>
@@ -494,6 +536,7 @@ export const ApprovalsView: React.FC<ApprovalsViewProps> = ({ currentUser }) => 
                 <tbody className="divide-y divide-gray-50">
                   {reservaReqs.map(r => (
                     <tr key={r.id} className="hover:bg-gray-50/50 transition-colors">
+                      <td className="px-4 py-3 text-xs font-bold text-gray-700">{r.tipo === 'reasignacion' ? 'Reasignación' : 'Reserva'}</td>
                       <td className="px-4 py-3 text-xs font-medium text-gray-800">{r.solicitado_nombre || r.solicitado_por}</td>
                       <td className="px-4 py-3 text-xs text-gray-600 max-w-[320px]">{r.descripcion}</td>
                       <td className="px-4 py-3 text-xs text-gray-500">{formatDate(r.solicitado_at)}</td>
@@ -501,11 +544,11 @@ export const ApprovalsView: React.FC<ApprovalsViewProps> = ({ currentUser }) => 
                       <td className="px-4 py-3">
                         {r.estado === 'pendiente' && (
                           <div className="flex gap-1.5">
-                            <button onClick={() => resolveApproval(r.id, 'aprobar', setReservaReqs)} disabled={processing === r.id}
+                            <button onClick={() => resolveApproval(r, 'aprobar', setReservaReqs)} disabled={processing === r.id}
                               className="flex items-center gap-1 px-3 py-1.5 bg-green-600 text-white text-xs font-bold rounded-lg hover:bg-green-700 disabled:opacity-50 transition-all">
                               {processing === r.id ? <RefreshCw className="w-3 h-3 animate-spin" /> : <Check className="w-3 h-3" />} Aprobar
                             </button>
-                            <button onClick={() => resolveApproval(r.id, 'rechazar', setReservaReqs)} disabled={processing === r.id}
+                            <button onClick={() => resolveApproval(r, 'rechazar', setReservaReqs)} disabled={processing === r.id}
                               className="flex items-center gap-1 px-3 py-1.5 bg-red-50 border border-red-200 text-red-600 text-xs font-bold rounded-lg hover:bg-red-100 disabled:opacity-50 transition-all">
                               <X className="w-3 h-3" /> Rechazar
                             </button>

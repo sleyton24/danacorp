@@ -115,7 +115,11 @@ export interface RealEstateUnit {
   numero: string;
   type: 'Departamento' | 'Bodega' | 'Estacionamiento';
   estado: 'Disponible' | 'Reservado' | 'Promesado' | 'Escriturado' | 'Libre Asignación' | 'Asignado';
-  
+  /** Solo lectura (lo calcula GET /api/units): la reserva espera aprobación de Supervisor/Admin. */
+  reservaPendienteAprobacion?: boolean;
+  /** Solo lectura: hay una solicitud de reasignación de cliente esperando aprobación. */
+  reasignacionPendiente?: boolean;
+
   superficie?: number;
   terraza?: number;
   orientacion?: string;
@@ -236,8 +240,11 @@ export interface RealEstateUnit {
   // Descuento directo desde UnitDetail
   descuentoPct?: number;
   descuentoCliente?: number;
+  /** Solo lectura: los maneja el backend (solicitud de descuento pendiente de aprobación). */
   descuentoPendiente?: boolean;
   descuentoSolicitudId?: string;
+  /** Solo lectura: % pedido (sobre la lista original) mientras la solicitud está pendiente. */
+  descuentoSolicitadoPct?: number;
 
   aplicaBonoPie?: boolean;
 

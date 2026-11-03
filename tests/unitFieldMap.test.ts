@@ -110,7 +110,6 @@ const VALORES: Record<string, unknown> = {
   fechaIngresoCBR: '2026-04-10', fechaInscripcionCBR: '2026-04-20',
   observaciones: 'Nota de prueba del barrido de campos',
   descuentoPct: 7.5, descuentoCliente: 7.5,
-  descuentoSolicitudId: 'dr-abc-123',
   asignadoPor: 'Vendedor Demo', fechaAsignacion: '2026-01-09',
   ejecutivoId: 'u2',
   gastosOperacionales: 41.5, gastosNotariales: 12.75, gastosConservador: 8.4,
@@ -294,7 +293,6 @@ describe('PATCH /api/units/:id — todo campo del fieldMap se persiste y vuelve 
       planPagos,
       documents: [],
       aplicaBonoPie: true,
-      descuentoPendiente: true,
       descuentoCliente: 4,
     });
     expect(patch.status).toBe(200);
@@ -304,7 +302,19 @@ describe('PATCH /api/units/:id — todo campo del fieldMap se persiste y vuelve 
     expect(guardada.estacionamientos).toEqual(['E-9']);
     expect(guardada.planPagos).toEqual(planPagos);
     expect(guardada.aplicaBonoPie).toBe(true);
-    expect(guardada.descuentoPendiente).toBe(true);
+  });
+
+  // El estado de la solicitud de descuento es del backend (lo fija la solicitud y lo limpia
+  // su resolución): si la pantalla pudiera escribirlo, una foto vieja dejaría la unidad
+  // "pendiente" para siempre o la soltaría de una solicitud viva.
+  it('descuentoPendiente y descuentoSolicitudId no se escriben desde el body', async () => {
+    const unitId = await crearUnidad('FM-DESC-BACKEND');
+    const patch = await request(app).patch(`/api/units/${unitId}`).set(auth(adminToken))
+      .send({ descuentoPendiente: true, descuentoSolicitudId: 'dr-inventada' });
+    expect(patch.status).toBe(200);
+    const guardada = await leerUnidad(unitId);
+    expect(guardada.descuentoPendiente).toBe(false);
+    expect(guardada.descuentoSolicitudId ?? null).toBeNull();
   });
 });
 
@@ -317,7 +327,9 @@ describe('UnitDetail no puede editar campos que el fieldMap no conoce', () => {
   const EDITABLES_VIA_SET_FORM_DATA = [
     'estado', 'clienteId', 'asignadoPor', 'fechaAsignacion', 'ejecutivoId',
     'precioVenta', 'pie', 'pieCuotas', 'reservaMonto',
-    'descuentoPct', 'descuentoCliente', 'descuentoSolicitudId',
+    // descuentoSolicitudId / descuentoPendiente ya no se editan desde la pantalla: los
+    // maneja el backend (solicitudes de descuento).
+    'descuentoPct', 'descuentoCliente',
     'observaciones', 'formaFinanciamiento', 'diaPago',
     'promesaPct', 'cuotasPct', 'escrituraPct', 'creditoPct',
     'promesaOn', 'cuotasOn', 'escrituraOn',
@@ -326,7 +338,7 @@ describe('UnitDetail no puede editar campos que el fieldMap no conoce', () => {
   /** Editables que el PATCH resuelve fuera del fieldMap (JSON o normalización a entero). */
   const EDITABLES_FUERA_DEL_FIELDMAP = [
     'bodegas', 'estacionamientos', 'planPagos', 'documents',
-    'aplicaBonoPie', 'descuentoPendiente',
+    'aplicaBonoPie',
   ];
 
   it('todo campo editado con handleChange() está en el fieldMap', () => {

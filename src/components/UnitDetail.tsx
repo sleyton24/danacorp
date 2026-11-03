@@ -49,6 +49,12 @@ function descuentoVigenteUnidad(u: RealEstateUnit): number {
   return (u.descuentoCliente != null && u.descuentoCliente > 0) ? u.descuentoCliente : pm;
 }
 
+/**
+ * Guardado confirmado en el que el backend decidió parte de la unidad: hoy, el descuento
+ * (quedó pedido a aprobación, así que se guardó el vigente y se recalculó el precio).
+ */
+type ResultadoUpdate = { ok: true; unidad: Partial<RealEstateUnit> };
+
 interface UnitDetailProps {
   unit: RealEstateUnit;
   client?: Client;
@@ -58,12 +64,12 @@ interface UnitDetailProps {
    * mostró el error): en ese caso el detalle no debe dar los cambios por guardados.
    * El tipo admite `void` para los llamadores viejos que no informan resultado.
    */
-  onUpdate: (unit: RealEstateUnit) => void | boolean | Promise<void | boolean>;
+  onUpdate: (unit: RealEstateUnit) => void | boolean | ResultadoUpdate | Promise<void | boolean | ResultadoUpdate>;
   /**
    * Guarda una unidad vinculada (bodega/estacionamiento) sin toasts ni bitácora propia:
    * sus errores se reportan agrupados junto al guardado del departamento.
    */
-  onPersistUnitSilently?: (unit: RealEstateUnit) => Promise<{ ok: boolean; error?: string }>;
+  onPersistUnitSilently?: (unit: RealEstateUnit) => Promise<{ ok: boolean; error?: string; unidad?: Partial<RealEstateUnit>; descuentoSolicitado?: unknown }>;
   allUnits?: RealEstateUnit[];
   currentUser: User;
   onSelectClient?: (clientId: string) => void;
@@ -442,6 +448,9 @@ export const UnitDetail: React.FC<UnitDetailProps> = ({
     if (paymentPlans.length > 0) setIncludePaymentPlan(true);
   }, [paymentPlans.length]);
 
+  // Descuento del depto en pantalla = el VIGENTE guardado. Se resincroniza no solo al cambiar
+  // de unidad sino cuando el backend cambia el descuento: una solicitud que se crea (el
+  // pedido queda aparte, sin aplicar) o que se resuelve (aprobada: se aplica).
   useEffect(() => {
     const pm = (unit.precioListaOriginal && unit.precioLista && unit.precioListaOriginal !== unit.precioLista)
       ? Math.round((1 - unit.precioLista / unit.precioListaOriginal) * 100 * 10) / 10
@@ -450,69 +459,20 @@ export const UnitDetail: React.FC<UnitDetailProps> = ({
       ? unit.descuentoCliente
       : pm;
     setDiscountInput(String(initial));
-    setDiscountPending(formData.descuentoPendiente || false);
+    setDiscountPending(unit.descuentoPendiente || false);
     setDiscountError('');
-  }, [unit.id]);
+  }, [unit.id, unit.descuentoPendiente, unit.descuentoCliente]);
 
-  const applyUnitDiscount = async () => {
-    const rawValue = parseFloat(discountInput);
-    if (isNaN(rawValue) || rawValue < 0) {
-      setDiscountError('Ingrese un número positivo entre 0 y el límite permitido.');
-      return;
-    }
-    if (rawValue === 0) {
-      setFormData(prev => ({ ...prev, descuentoPct: 0, precioVenta: prev.precioLista, descuentoPendiente: false }));
-      setDiscountPending(false);
-      setDiscountError('');
-      return;
-    }
-    if (rawValue > discountCfg.supervisorMaxPct) {
-      setDiscountError(`El descuento máximo permitido es ${discountCfg.supervisorMaxPct}%`);
-      return;
-    }
-    setDiscountError('');
-    const precioVenta = Math.round(formData.precioLista * (1 - rawValue / 100) * 100) / 100;
-    const descuentoMonto = Math.round((formData.precioLista - precioVenta) * 100) / 100;
-
-    if (['Admin', 'JefeSala', 'Supervisor'].includes(currentUser.role)) {
-      const now = new Date().toLocaleString('es-CL', { day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' });
-      setFormData(prev => ({
-        ...prev,
-        descuentoPct: rawValue,
-        precioVenta,
-        descuentoPendiente: false,
-        observaciones: `[SISTEMA ${now} - ${currentUser.name}]\n• Descuento ${rawValue}% aplicado → Precio Venta: ${precioVenta} UF\n\n` + (prev.observaciones || ''),
-      }));
-      setDiscountPending(false);
-    } else if (currentUser.role === 'Ventas') {
-      const token = localStorage.getItem('dw_token');
-      if (!token) return;
-      try {
-        const res = await fetch('/api/discount-requests', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-          body: JSON.stringify({
-            projectId: unit.projectId, unitId: unit.id, unitNumero: unit.numero,
-            precioOriginal: formData.precioLista, precioSolicitado: precioVenta,
-            descuentoPct: rawValue, descuentoMonto,
-            origen: 'UnitDetail', cotizacionId: null,
-          }),
-        });
-        if (res.ok) {
-          const dr = await res.json() as { id: string };
-          setFormData(prev => ({ ...prev, descuentoPct: rawValue, descuentoPendiente: true, descuentoSolicitudId: dr.id }));
-          setDiscountPending(true);
-          const msg = rawValue > discountCfg.jefeMaxPct
-            ? `Descuento ${rawValue}% — requiere aprobación de JefeSala y Supervisor.`
-            : `Descuento ${rawValue}% — requiere aprobación de JefeSala.`;
-          setDiscountError(msg);
-        } else {
-          setDiscountError('Error al enviar solicitud.');
-        }
-      } catch {
-        setDiscountError('No se pudo conectar con el servidor.');
-      }
-    }
+  // Aviso previo al guardado: el descuento que se está escribiendo, ¿se aplicará directo o
+  // quedará como solicitud? Misma regla que aplica el backend al guardar (PATCH /api/units).
+  // Solo orienta: si la pantalla y el backend difieren, manda el backend.
+  const avisoAprobacionDescuento = (vigente: number, nuevo: number, precioListaOriginal: number, precioLista: number): string | null => {
+    if (!(nuevo > vigente + 0.0001) || currentUser.role === 'Admin' || !(precioLista > 0)) return null;
+    const precio = Math.round(precioListaOriginal * (1 - nuevo / 100) * 100) / 100;
+    const sobreLista = Math.round(((precioLista - precio) / precioLista) * 10000) / 100;
+    if (sobreLista > discountCfg.supervisorMaxPct) return `Supera el máximo del proyecto (${discountCfg.supervisorMaxPct}%)`;
+    const limite = currentUser.role === 'Supervisor' ? discountCfg.supervisorMaxPct : currentUser.role === 'JefeSala' ? discountCfg.jefeMaxPct : 0;
+    return sobreLista > limite ? 'Al guardar se enviará a aprobación' : null;
   };
 
   const handleSelectPlan = (planId: string) => {
@@ -634,6 +594,16 @@ export const UnitDetail: React.FC<UnitDetailProps> = ({
   // ya gobierna el rol Lectura y las unidades asociadas a un padre.
   const isReadOnly = currentUser.role === 'Lectura' || isAssociatedToParent || proyectoTerminado === true;
   const puedeReasignar = ['Admin', 'Supervisor', 'JefeSala'].includes(currentUser.role);
+  // Reserva pendiente de aprobación (dato del servidor, no del formulario). Mientras
+  // espera: solo Admin la avanza a Promesado/Escriturado, y el cambio de cliente solo lo
+  // puede SOLICITAR JefeSala (lo aprueba Supervisor/Admin). El backend aplica lo mismo.
+  const reservaPendiente = !!unit.reservaPendienteAprobacion && unit.estado === 'Reservado';
+  const bloqueaAvancePorReserva = reservaPendiente && currentUser.role !== 'Admin';
+  const reasignacionComoSolicitud = reservaPendiente && currentUser.role === 'JefeSala';
+  const reasignacionBloqueada = reservaPendiente && (currentUser.role !== 'JefeSala' || !!unit.reasignacionPendiente);
+  // Ventas/JefeSala no saltan de Disponible a Promesado/Escriturado: primero se reserva
+  // (eso genera la solicitud de aprobación). Mismo bloqueo en el backend.
+  const debeReservarPrimero = ['Disponible', 'Libre Asignación'].includes(unit.estado) && ['Ventas', 'JefeSala'].includes(currentUser.role);
 
   // Cambio 2: reasignación de ejecutivo (solo Admin/Supervisor/JefeSala, cualquier estado)
   // FIX 4: editable para todos excepto Ventas y Lectura (Admin/Supervisor/JefeSala)
@@ -1050,9 +1020,10 @@ export const UnitDetail: React.FC<UnitDetailProps> = ({
    * Devuelve la lista de errores (vacía si todo se guardó). Solo guarda lo que cambió y
    * respeta canEditFinanciero, el mismo permiso que habilita los inputs.
    */
-  const guardarUnidadesVinculadas = async (): Promise<string[]> => {
-    if (!canEditFinanciero || !onPersistUnitSilently) return [];
+  const guardarUnidadesVinculadas = async (): Promise<{ errores: string[]; pedidos: number }> => {
+    if (!canEditFinanciero || !onPersistUnitSilently) return { errores: [], pedidos: 0 };
     const errores: string[] = [];
+    let pedidos = 0;
     for (const u of [...linkedAssets.storages, ...linkedAssets.parkings]) {
       const vigente = descuentoVigenteUnidad(u);
       const pct = linkedDiscounts[u.id] ?? vigente;
@@ -1066,9 +1037,16 @@ export const UnitDetail: React.FC<UnitDetailProps> = ({
       const r = await onPersistUnitSilently({
         ...u, descuentoPct: pct, descuentoCliente: pct, aplicaBonoPie: bono,
       });
-      if (!r.ok) errores.push(`${u.type} ${u.numero}: ${r.error || 'error desconocido'}`);
+      if (!r.ok) { errores.push(`${u.type} ${u.numero}: ${r.error || 'error desconocido'}`); continue; }
+      if (r.descuentoSolicitado) pedidos++;
+      if (r.unidad) {
+        // El backend dejó el descuento vigente (el pedido espera aprobación): la fila vuelve a él.
+        const eff = descuentoVigenteUnidad({ ...u, ...r.unidad } as RealEstateUnit);
+        setLinkedDiscounts(prev => ({ ...prev, [u.id]: eff }));
+        setLinkedDiscountInputs(prev => ({ ...prev, [u.id]: String(eff) }));
+      }
     }
-    return errores;
+    return { errores, pedidos };
   };
 
   /** Devuelve true solo si el backend confirmó el guardado. */
@@ -1202,11 +1180,16 @@ export const UnitDetail: React.FC<UnitDetailProps> = ({
       // formData pasa a ser EXACTAMENTE lo guardado. Sin esto, los campos que solo
       // existen en el payload (precio de venta, forma de pago, bitácora) dejarían la
       // ficha marcada como "con cambios sin guardar" apenas termina de guardar.
-      setFormData(payload);
-      const errores = await guardarUnidadesVinculadas();
+      // Si el backend decidió el descuento (quedó pedido a aprobación), manda lo suyo.
+      const delBackend = typeof guardado === 'object' && guardado ? guardado.unidad : undefined;
+      setFormData(delBackend ? { ...payload, ...delBackend } : payload);
+      const { errores, pedidos } = await guardarUnidadesVinculadas();
+      const pidioAprobacion = !!delBackend?.descuentoPendiente || pedidos > 0;
       if (errores.length > 0) {
         const cuales = errores.length === 1 ? 'una unidad vinculada' : `${errores.length} unidades vinculadas`;
         showToast?.(`Cambios guardados, pero no se pudo guardar ${cuales}: ${errores.join(' · ')}`, 'error');
+      } else if (pidioAprobacion) {
+        showToast?.('Cambios guardados. El descuento quedó pendiente de aprobación: se aplicará cuando lo aprueben.');
       } else {
         showToast?.('Cambios guardados');
       }
@@ -1615,8 +1598,19 @@ export const UnitDetail: React.FC<UnitDetailProps> = ({
                     title={isReadOnly ? 'El proyecto está terminado: el estado no se puede cambiar' : 'Cambiar estado de la unidad'}
                     className={`w-full sm:w-auto min-h-[44px] px-4 py-2 rounded-lg text-base font-semibold border-2 shadow-sm outline-none focus:ring-2 focus:ring-offset-1 ${isReadOnly ? 'opacity-60 cursor-not-allowed' : 'cursor-pointer'} ${estadoStyles[formData.estado] ?? estadoStyles.Disponible}`}
                 >
-                    {['Disponible', 'Reservado', 'Promesado', 'Escriturado'].map(s => <option key={s} value={s}>● {s}</option>)}
+                    {['Disponible', 'Reservado', 'Promesado', 'Escriturado'].map(s => (
+                      <option key={s} value={s} disabled={(bloqueaAvancePorReserva || debeReservarPrimero) && (s === 'Promesado' || s === 'Escriturado')}>● {s}</option>
+                    ))}
                 </select>
+                {reservaPendiente && (
+                    <span
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-amber-100 text-amber-800 text-xs font-bold"
+                      title={bloqueaAvancePorReserva ? 'Solo un Administrador puede avanzarla a Promesado o Escriturado mientras espera aprobación' : 'Avanzarla a Promesado o Escriturado la aprueba'}
+                    >
+                      <AlertTriangle className="w-3.5 h-3.5" />
+                      Reserva pendiente de aprobación{unit.reasignacionPendiente ? ' · reasignación solicitada' : ''}
+                    </span>
+                )}
                 {!isReadOnly && (
                     <button onClick={() => void handleSaveWithLog()} className={`w-full sm:w-auto min-h-[44px] px-5 py-2.5 rounded-xl font-bold text-sm flex items-center justify-center gap-2 shadow-lg transition-all active:scale-95 ${hasUnsavedChanges ? 'bg-orange-500 hover:bg-orange-600 text-white' : 'bg-blue-600 hover:bg-blue-700 text-white'}`}>
                         <Save className="w-4 h-4" />
@@ -1659,12 +1653,12 @@ export const UnitDetail: React.FC<UnitDetailProps> = ({
                         >
                           <ExternalLink className="w-4 h-4 text-blue-500" /> Ver Expediente
                         </button>
-                        {canAssign && canAssignClient && onAssignClient && (
+                        {canAssign && canAssignClient && onAssignClient && !reasignacionBloqueada && (
                           <button
                             onClick={() => { setClientMenuOpen(false); setAssignSearch(''); setIsAssignModalOpen(true); }}
                             className="w-full px-4 py-3 text-sm font-medium text-left hover:bg-gray-50 flex items-center gap-3"
                           >
-                            <UserPlus className="w-4 h-4 text-green-500" /> Reasignar Cliente
+                            <UserPlus className="w-4 h-4 text-green-500" /> {reasignacionComoSolicitud ? 'Solicitar reasignación' : 'Reasignar Cliente'}
                           </button>
                         )}
                         {canAssign && canAssignClient && onUnassignClient && (
@@ -1698,7 +1692,7 @@ export const UnitDetail: React.FC<UnitDetailProps> = ({
                     <div className="bg-white rounded-2xl shadow-2xl w-full max-w-lg max-h-[80vh] flex flex-col overflow-hidden">
                       <div className="flex justify-between items-center p-5 border-b border-gray-100">
                         <h3 className="text-lg font-bold text-gray-900">
-                          Asignar Cliente a {unit.type} {unit.numero}
+                          {reasignacionComoSolicitud ? 'Solicitar reasignación de' : 'Asignar Cliente a'} {unit.type} {unit.numero}
                         </h3>
                         <button onClick={() => { setIsAssignModalOpen(false); setPendingEstado(null); }} className="p-1 hover:bg-gray-100 rounded-lg">
                           <X className="w-5 h-5 text-gray-500" />
@@ -1726,7 +1720,9 @@ export const UnitDetail: React.FC<UnitDetailProps> = ({
                           <button
                             key={c.id}
                             onClick={() => {
-                              zeroAllDiscounts(); // FIX 2: nuevo cliente → descuentos a 0
+                              // FIX 2: nuevo cliente → descuentos a 0. Si es solo una SOLICITUD de
+                              // reasignación, la unidad sigue con el cliente actual: no tocar nada.
+                              if (!reasignacionComoSolicitud) zeroAllDiscounts();
                               onAssignClient?.(c.id, unit.id);
                               setIsAssignModalOpen(false);
                               if (pendingEstado && pendingEstado !== 'Reservado') {
@@ -2451,7 +2447,15 @@ export const UnitDetail: React.FC<UnitDetailProps> = ({
                             {ajusteBadge(dctoPct, ufAjuste, mode)}
                           </div>
                           {discountError && <p className="text-[9px] text-red-600 font-bold mt-0.5">{discountError}</p>}
-                          {discountPending && <p className="text-[9px] text-amber-600 font-bold mt-0.5">Pend. autorización</p>}
+                          {discountPending && (
+                            <p className="text-[9px] text-amber-600 font-bold mt-0.5">
+                              Pend. autorización{unit.descuentoSolicitadoPct != null ? ` (${formatPct(unit.descuentoSolicitadoPct)}%)` : ''}
+                            </p>
+                          )}
+                          {!discountPending && (() => {
+                            const aviso = avisoAprobacionDescuento(descuentoVigenteUnidad(unit), dctoPct, orig, unit.precioLista);
+                            return aviso && <p className="text-[9px] text-amber-600 font-bold mt-0.5">{aviso}</p>;
+                          })()}
                         </td>
                         <td className="px-2 py-2 text-right">
                           <NumberCell
@@ -2492,6 +2496,9 @@ export const UnitDetail: React.FC<UnitDetailProps> = ({
                       setLinkedDiscountInputs(prev => ({ ...prev, [u.id]: String(pct) }));
                       setLinkedDiscounts(prev => ({ ...prev, [u.id]: pct }));
                     };
+                    // Cada unidad vinculada tiene su propio descuento y su propia solicitud.
+                    const pendiente = !!u.descuentoPendiente;
+                    const aviso = pendiente ? null : avisoAprobacionDescuento(descuentoVigenteUnidad(u), dctoPct, orig, u.precioLista);
                     return (
                       <tr key={u.id} className="hover:bg-gray-50/60 transition-colors">
                         <td className="px-3 py-2 text-gray-600 text-[11px]">
@@ -2509,18 +2516,24 @@ export const UnitDetail: React.FC<UnitDetailProps> = ({
                               step={mode === '%' ? '0.01' : '1'}
                               value={mode === '%' ? dctoPct : ufAjuste}
                               onCommit={n => aplicarPct(mode === '%' ? n : descuentoDesdePrecio(orig, orig - n))}
-                              disabled={!canEditFinanciero || !hasClient}
+                              disabled={!canEditFinanciero || pendiente || !hasClient}
                               className="w-16 px-1.5 py-1 bg-white border border-gray-200 rounded text-xs font-mono text-right outline-none focus:ring-1 focus:ring-amber-200 disabled:opacity-50"
                             />
                             {ajusteBadge(dctoPct, ufAjuste, mode)}
                           </div>
+                          {pendiente && (
+                            <p className="text-[9px] text-amber-600 font-bold mt-0.5">
+                              Pend. autorización{u.descuentoSolicitadoPct != null ? ` (${formatPct(u.descuentoSolicitadoPct)}%)` : ''}
+                            </p>
+                          )}
+                          {aviso && <p className="text-[9px] text-amber-600 font-bold mt-0.5">{aviso}</p>}
                         </td>
                         <td className="px-2 py-2 text-right">
                           <NumberCell
                             value={final}
                             title={bono ? 'Escribe el precio que paga el comprador; el bono lo infla al precio publicado' : 'Escribe el precio de cierre y el descuento se calcula solo'}
                             onCommit={n => aplicarPct(descuentoDesdePrecio(orig, n))}
-                            disabled={!canEditFinanciero || !hasClient}
+                            disabled={!canEditFinanciero || pendiente || !hasClient}
                             className={`w-24 px-1.5 py-1 bg-white border border-gray-200 rounded text-[11px] font-mono font-bold text-right outline-none focus:ring-1 focus:ring-blue-200 disabled:opacity-50 disabled:bg-transparent disabled:border-transparent ${hasDiscount ? 'text-red-600' : 'text-gray-800'}`}
                           />
                           {bono && (

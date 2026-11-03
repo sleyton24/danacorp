@@ -42,7 +42,17 @@ const Quoter = React.lazy(() => import('./components/Quoter').then(m => ({ defau
  * sobre un discriminante booleano no es confiable en el punto de uso — el mismo motivo
  * que documenta validarOrdenCBR() en utils/hitosCredito.ts.
  */
-type ResultadoGuardado = { ok: boolean; error?: string };
+/**
+ * Resultado de un PATCH de unidad. Cuando el backend decide el descuento (lo dejó como
+ * solicitud de aprobación, o la pantalla traía una foto vieja), `unidad` trae los valores
+ * de descuento y precio que realmente quedaron guardados.
+ */
+type ResultadoGuardado = {
+  ok: boolean;
+  error?: string;
+  unidad?: Partial<RealEstateUnit>;
+  descuentoSolicitado?: { descuentoPct: number; sobreLista: number; estado: string };
+};
 
 const LazyFallback = () => (
   <div className="flex items-center justify-center h-64 gap-3 text-gray-400">
@@ -286,12 +296,9 @@ const App: React.FC = () => {
           // Reservas y cronograma_pago solo son visibles/resolubles por Admin/Supervisor
           // (GET /api/approval-requests exige ese rol) — JefeSala queda fuera de este fetch.
           if (['Admin', 'Supervisor'].includes(currentUser.role)) {
-            const [rCrono, rReserva] = await Promise.all([
-              fetch('/api/approval-requests?tipo=cronograma_pago&estado=pendiente', { headers: { Authorization: `Bearer ${tok}` } }),
-              fetch('/api/approval-requests?tipo=reserva&estado=pendiente', { headers: { Authorization: `Bearer ${tok}` } }),
-            ]);
-            if (rCrono.ok) count += (await rCrono.json() as unknown[]).length;
-            if (rReserva.ok) count += (await rReserva.json() as unknown[]).length;
+            const resps = await Promise.all(['cronograma_pago', 'reserva', 'reasignacion'].map(tipo =>
+              fetch(`/api/approval-requests?tipo=${tipo}&estado=pendiente`, { headers: { Authorization: `Bearer ${tok}` } })));
+            for (const r of resps) if (r.ok) count += (await r.json() as unknown[]).length;
           }
           setPendingApprovalsCount(count);
         }
@@ -384,7 +391,12 @@ const App: React.FC = () => {
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tok}` },
         body: JSON.stringify(unit),
       });
-      if (res.ok) return { ok: true };
+      if (res.ok) {
+        try {
+          const body = await res.json() as { unidad?: Partial<RealEstateUnit>; descuentoSolicitado?: ResultadoGuardado['descuentoSolicitado'] };
+          return { ok: true, unidad: body?.unidad, descuentoSolicitado: body?.descuentoSolicitado };
+        } catch { return { ok: true }; }
+      }
       // El backend responde { error } en texto plano de negocio; si no se puede leer,
       // el código HTTP es mejor que un mensaje genérico inventado.
       let mensaje = `El servidor rechazó el guardado (HTTP ${res.status}).`;
@@ -405,7 +417,10 @@ const App: React.FC = () => {
    */
   const persistUnitSilently = async (unit: RealEstateUnit) => {
     const r = await persistUnit(unit);
-    if (r.ok) setUnits(prev => prev.map(u => u.id === unit.id ? unit : u));
+    if (r.ok) {
+      const guardada = { ...unit, ...(r.unidad ?? {}) };
+      setUnits(prev => prev.map(u => u.id === unit.id ? guardada : u));
+    }
     return r;
   };
 
@@ -489,22 +504,26 @@ const App: React.FC = () => {
    * el efecto de re-sincronización de UnitDetail y se perderían las ediciones del
    * usuario, que es justo lo que hay que conservar para que pueda reintentar.
    */
-  const handleUpdateUnit = async (updatedUnit: RealEstateUnit): Promise<boolean> => {
+  const handleUpdateUnit = async (updatedUnit: RealEstateUnit): Promise<boolean | { ok: true; unidad: Partial<RealEstateUnit> }> => {
     const oldUnit = units.find(u => u.id === updatedUnit.id);
     const r = await persistUnit(updatedUnit);
     if (!r.ok) {
       showToast(r.error, 'error');
       return false;
     }
-    setUnits(prev => prev.map(u => u.id === updatedUnit.id ? updatedUnit : u));
-    if (selectedUnit?.id === updatedUnit.id) setSelectedUnit(updatedUnit);
+    // Lo que el backend dejó guardado manda sobre lo enviado (descuento pedido a aprobación).
+    const guardada = { ...updatedUnit, ...(r.unidad ?? {}) };
+    setUnits(prev => prev.map(u => u.id === updatedUnit.id ? guardada : u));
+    if (selectedUnit?.id === updatedUnit.id) setSelectedUnit(guardada);
     if (oldUnit && oldUnit.estado !== updatedUnit.estado) {
         addAuditLog('Inventario', 'Cambio Estado', `${updatedUnit.type} ${updatedUnit.numero}`, `Estado actualizado: ${oldUnit.estado} → ${updatedUnit.estado}`);
     } else {
         addAuditLog('Inventario', 'Actualización', `${updatedUnit.type} ${updatedUnit.numero}`, `Datos de la unidad modificados.`);
     }
-    showToast('Unidad actualizada');
-    return true;
+    showToast(r.descuentoSolicitado
+      ? `Unidad actualizada. El descuento de ${updatedUnit.type} ${updatedUnit.numero} quedó pendiente de aprobación.`
+      : 'Unidad actualizada');
+    return r.unidad ? { ok: true, unidad: r.unidad } : true;
   };
 
   const refreshUnits = async () => {
@@ -589,17 +608,53 @@ const App: React.FC = () => {
       }
   };
 
-  const handleAssignUnit = (clientId: string, unitId: string) => {
+  /**
+   * Asigna un cliente a una unidad. Espera la respuesta del backend antes de tocar la UI:
+   * la asignación puede rechazarse (409: unidad tomada, reserva pendiente) o quedar como
+   * SOLICITUD de reasignación (202, JefeSala con reserva pendiente), y en ninguno de esos
+   * casos la unidad cambia de cliente.
+   */
+  const handleAssignUnit = async (clientId: string, unitId: string) => {
+    const tok = tokenRef.current;
+    if (!tok) { showToast('Sesión expirada: vuelve a iniciar sesión.', 'error'); return; }
+    let res: Response;
+    try {
+      res = await fetch(`/api/units/${unitId}/assign`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tok}` },
+        body: JSON.stringify({ clienteId: clientId, asignadoPor: currentUser.name }),
+      });
+    } catch {
+      showToast('No se pudo conectar con el servidor. La unidad NO se asignó.', 'error');
+      return;
+    }
+    if (res.status === 202) {
+      const marcar = (u: RealEstateUnit) => u.id === unitId ? { ...u, reasignacionPendiente: true } : u;
+      setUnits(prev => prev.map(marcar));
+      setSelectedUnit(prev => prev ? marcar(prev) : prev);
+      showToast('Solicitud de reasignación enviada: queda pendiente de aprobación de Supervisor o Administrador.');
+      return;
+    }
+    if (!res.ok) {
+      let mensaje = `No se pudo asignar la unidad (HTTP ${res.status}).`;
+      try { const b = await res.json() as { error?: string }; if (b?.error) mensaje = b.error; } catch { /* sin JSON */ }
+      showToast(mensaje, 'error');
+      return;
+    }
     try {
       const nowDate = new Date();
       const isoDate = nowDate.toISOString().split('T')[0];
       const todayLocal = nowDate.toLocaleDateString('es-CL');
 
+      // Ventas/JefeSala reservando una unidad libre genera una solicitud de aprobación.
+      const quedaPendiente = ['Ventas', 'JefeSala'].includes(currentUser.role);
       // Fix B: función pura para aplicar los cambios de asignación
       const applyAssignment = (u: RealEstateUnit) => ({
         ...u,
         clienteId: clientId,
         estado: 'Reservado' as const,
+        reservaPendienteAprobacion: u.estado === 'Reservado' ? u.reservaPendienteAprobacion : quedaPendiente,
+        reasignacionPendiente: false,
         asignadoPor: currentUser.name,
         fechaAsignacion: todayLocal,
         fechaReserva: u.fechaReserva || isoDate,
@@ -624,21 +679,14 @@ const App: React.FC = () => {
       const unit = units.find(u => u.id === unitId);
       const client = clients.find(c => c.id === clientId);
 
-      // persist
-      const tok = tokenRef.current;
-      if (tok) {
-        fetch(`/api/units/${unitId}/assign`, {
-          method: 'PATCH',
-          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tok}` },
-          body: JSON.stringify({ clienteId: clientId, asignadoPor: currentUser.name }),
-        }).catch(() => {});
-        if (client) persistClient({ ...client, ejecutivoId: currentUser.id });
-      }
+      if (client) persistClient({ ...client, ejecutivoId: currentUser.id });
 
       if (unit && client) {
         addAuditLog('Clientes', 'Asignación', client.nombre, `Asignación de unidad ${unit.numero}. Ejecutivo: ${currentUser.name}.`);
       }
-      showToast('Unidad asignada correctamente');
+      showToast(quedaPendiente && unit?.estado !== 'Reservado'
+        ? 'Unidad reservada: queda pendiente de aprobación de Supervisor o Administrador.'
+        : 'Unidad asignada correctamente');
     } catch {
       showToast('Error al asignar unidad', 'error');
     }
@@ -1140,7 +1188,7 @@ const App: React.FC = () => {
             )}
             {renderView === 'approvals' && (
               <React.Suspense fallback={<LazyFallback />}>
-                <ApprovalsView currentUser={currentUser} />
+                <ApprovalsView currentUser={currentUser} onUnidadesCambiadas={refreshUnits} />
               </React.Suspense>
             )}
             {renderView === 'performance' && (

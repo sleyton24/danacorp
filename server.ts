@@ -18,6 +18,9 @@ import { db, withTx, ping, pool, type Db } from './db';
 import { extractTransactionData } from './ai';
 import { canAccessProject, getProjectAccessDecision } from './projectAccess';
 import { saldosDePlan } from './planPagos';
+// Misma función de precio que usa Unit Detail: el backend recalcula precio_venta cuando es
+// él quien decide el descuento (solicitudes de descuento), y tiene que dar el mismo número.
+import { calcResumenUnidad, descuentoDesdePrecio } from './src/utils/pricingUtils';
 import {
   CAMPOS_PROGRAMA, unidadDesdeFila, validarCambioVinculos, unidadesALiberar, vinculosCambiaron,
   normalizarPrograma, diferencias, motivosNoLimpio, planificarReimportacion,
@@ -457,9 +460,9 @@ async function migrateReservas() {
 // Libera una unidad a Disponible. Reusado por: vencimiento de reserva (10d),
 // vencimiento de aprobación de reserva (72h) y rechazo explícito de reserva.
 // Cierra la última entrada abierta del historial, deja al cliente como Prospecto y
-// devuelve datos de la unidad para notificar.
-async function liberarUnidad(unitId: string, motivo: string): Promise<{ numero: string; type: string; cliente_id: string | null; reserva_vendedor_id: string | null; cliente_nombre: string | null } | null> {
-  const u = await db.prepare(`SELECT u.numero, u.type, u.cliente_id, u.reserva_vendedor_id, u.historial_ocupacion, c.nombre AS cliente_nombre
+// devuelve datos de la unidad para notificar. `q` permite correrla dentro de una tx.
+async function liberarUnidad(unitId: string, motivo: string, q: Db = db): Promise<{ numero: string; type: string; cliente_id: string | null; reserva_vendedor_id: string | null; cliente_nombre: string | null } | null> {
+  const u = await q.prepare(`SELECT u.numero, u.type, u.cliente_id, u.reserva_vendedor_id, u.historial_ocupacion, c.nombre AS cliente_nombre
     FROM units u LEFT JOIN clients c ON c.id = u.cliente_id WHERE u.id = ?`).get(unitId) as
     { numero: string; type: string; cliente_id: string | null; reserva_vendedor_id: string | null; historial_ocupacion: string; cliente_nombre: string | null } | undefined;
   if (!u) return null;
@@ -467,12 +470,69 @@ async function liberarUnidad(unitId: string, motivo: string): Promise<{ numero: 
   type HistEntry = { fechaFin?: string; [k: string]: unknown };
   const hist = (() => { try { return JSON.parse(u.historial_ocupacion || '[]') as HistEntry[]; } catch { return [] as HistEntry[]; } })();
   const updHist = hist.map((h, idx) => idx === hist.length - 1 && !h.fechaFin ? { ...h, fechaFin: nowISO, motivo } : h);
+  // El descuento pendiente era de la ocupación que se cierra: su solicitud queda sin efecto.
+  await cancelarDescuentoPendienteDeUnidad(q, unitId);
   // P2.1: vaciar plan_pagos al liberar (mismo criterio que el reset de descuentos): el
   // cronograma pertenecía a la ocupación que se está cerrando; no debe quedar pegado a la unidad.
-  await db.prepare(`UPDATE units SET estado='Disponible', cliente_id=NULL, asignado_por=NULL, fecha_asignacion=NULL, descuento_cliente=NULL, descuento_pct=0, descuento_pendiente=0, reserva_vendedor_id=NULL, reserva_expira=NULL, fecha_reserva=NULL, fecha_promesa=NULL, fecha_escritura=NULL, fecha_solicitud_credito=NULL, fecha_aprobacion_credito=NULL, fecha_termino_pago=NULL, fecha_alzamiento=NULL, fecha_entrega=NULL, fecha_pago=NULL, plan_pagos='[]', total_pagado=0, saldo_por_pagar=0, historial_ocupacion=?, updated_at=? WHERE id=?`)
+  await q.prepare(`UPDATE units SET estado='Disponible', cliente_id=NULL, asignado_por=NULL, fecha_asignacion=NULL, descuento_cliente=NULL, descuento_pct=0, descuento_pendiente=0, reserva_vendedor_id=NULL, reserva_expira=NULL, fecha_reserva=NULL, fecha_promesa=NULL, fecha_escritura=NULL, fecha_solicitud_credito=NULL, fecha_aprobacion_credito=NULL, fecha_termino_pago=NULL, fecha_alzamiento=NULL, fecha_entrega=NULL, fecha_pago=NULL, plan_pagos='[]', total_pagado=0, saldo_por_pagar=0, historial_ocupacion=?, updated_at=? WHERE id=?`)
     .run(JSON.stringify(updHist), nowISO, unitId);
-  if (u.cliente_id) await db.prepare(`UPDATE clients SET estado='Prospecto' WHERE id=?`).run(u.cliente_id);
+  if (u.cliente_id) await q.prepare(`UPDATE clients SET estado='Prospecto' WHERE id=?`).run(u.cliente_id);
   return u;
+}
+
+// Asigna (o reasigna) un cliente a una unidad dejándola Reservada. Compartido por
+// PATCH /api/units/:id/assign y por la aprobación de una solicitud de reasignación,
+// para que ambos caminos escriban exactamente lo mismo. Corre dentro de la tx del llamador.
+async function asignarClienteEnTx(tx: Db, unit: { id: string; cliente_id: string | null; project_id: string; historial_ocupacion: string }, o: {
+  clienteId: string; vendedorId: string; vendedorNombre: string; asignadoPor: string; fechaAsignacion: string; fechaReserva: string; now: string;
+}): Promise<{ clienteNombre: string; clienteRut: string }> {
+  const cliente = await tx.prepare('SELECT id, nombre, rut FROM clients WHERE id = ?').get(o.clienteId) as { id: string; nombre: string; rut?: string } | undefined;
+  const clienteNombre = cliente?.nombre || '';
+  const clienteRut = cliente?.rut || '';
+
+  const config = await getProjectDiscountConfig(unit.project_id);
+  const expira = new Date(new Date(o.now).getTime() + config.duracionReservaDias * 24 * 60 * 60 * 1000).toISOString();
+
+  type HistEntry = { fechaFin?: string; [k: string]: unknown };
+  const hist = (() => { try { return JSON.parse(unit.historial_ocupacion || '[]') as HistEntry[]; } catch { return [] as HistEntry[]; } })();
+  if (unit.cliente_id && unit.cliente_id !== o.clienteId) {
+    const lastIdx = hist.length - 1;
+    if (lastIdx >= 0 && !hist[lastIdx].fechaFin) {
+      hist[lastIdx] = { ...hist[lastIdx], fechaFin: o.now, motivo: 'Reasignación' };
+    }
+  }
+  const yaExisteEntradaActiva = hist.length > 0 && !hist[hist.length - 1].fechaFin && (hist[hist.length - 1] as { clienteId?: string }).clienteId === o.clienteId;
+  if (!yaExisteEntradaActiva) {
+    hist.push({ tipo: 'Reserva', clienteId: o.clienteId, clienteNombre, clienteRut, vendedorId: o.vendedorId, vendedorNombre: o.vendedorNombre, fechaInicio: o.now });
+  }
+
+  // La asignación reinicia los descuentos: un descuento pendiente de aprobación queda sin efecto.
+  await cancelarDescuentoPendienteDeUnidad(tx, unit.id);
+  await tx.prepare(`
+    UPDATE units SET
+      cliente_id = ?,
+      asignado_por = ?,
+      fecha_asignacion = ?,
+      fecha_reserva = COALESCE(fecha_reserva, ?),
+      estado = 'Reservado',
+      reserva_vendedor_id = ?,
+      reserva_expira = ?,
+      historial_ocupacion = ?,
+      fecha_promesa = NULL,
+      fecha_escritura = NULL,
+      fecha_solicitud_credito = NULL,
+      fecha_aprobacion_credito = NULL,
+      fecha_termino_pago = NULL,
+      fecha_alzamiento = NULL,
+      fecha_entrega = NULL,
+      fecha_pago = NULL,
+      descuento_cliente = NULL,
+      descuento_pct = 0,
+      descuento_pendiente = 0,
+      updated_at = CURRENT_TIMESTAMP
+    WHERE id = ?
+  `).run(o.clienteId, o.asignadoPor, o.fechaAsignacion, o.fechaReserva, o.vendedorId, expira, JSON.stringify(hist), unit.id);
+  return { clienteNombre, clienteRut };
 }
 
 // ── Bloque D: decisión ÚNICA de aprobación de reserva ──────────────────────────
@@ -484,12 +544,14 @@ function requiereAprobacionReserva(estadoAnterior: string | undefined, estadoNue
     && (userRole === 'Ventas' || userRole === 'JefeSala');
 }
 // INSERT de la solicitud DENTRO de una transacción (atómico con el UPDATE de la unidad).
-async function insertarSolicitudReserva(tx: Db, o: { id: string; userId: string; userName: string; unitId: string; projectId: string | null; tipo: string; numero: string }) {
+// datos.clienteId fija PARA QUIÉN se pidió la reserva: rechazo y vencimiento solo liberan
+// la unidad si sigue reservada para ese mismo cliente (ver reservaSigueVigente).
+async function insertarSolicitudReserva(tx: Db, o: { id: string; userId: string; userName: string; unitId: string; projectId: string | null; tipo: string; numero: string; clienteId: string | null }) {
   const desc = `Reserva de ${o.tipo} ${o.numero} requiere aprobación`;
-  await tx.prepare(`INSERT INTO approval_requests (id, tipo, estado, solicitado_por, solicitado_nombre, unit_id, project_id, descripcion)
-    VALUES (?, 'reserva', 'pendiente', ?, ?, ?, ?, ?)`).run(o.id, o.userId, o.userName, o.unitId, o.projectId, desc);
+  await tx.prepare(`INSERT INTO approval_requests (id, tipo, estado, solicitado_por, solicitado_nombre, unit_id, project_id, descripcion, datos)
+    VALUES (?, 'reserva', 'pendiente', ?, ?, ?, ?, ?, ?)`).run(o.id, o.userId, o.userName, o.unitId, o.projectId, desc, JSON.stringify({ clienteId: o.clienteId }));
 }
-// Notifica a Supervisor y Admin (fuera de la tx) que hay una reserva pendiente de aprobación.
+// Notifica a Supervisor y Admin (fuera de la tx) que hay una solicitud pendiente de aprobación.
 function notificarReservaPendiente(o: { approvalId: string; userName: string; tipo: string; numero: string; clienteNombre?: string | null }) {
   for (const rol of ['Supervisor', 'Admin']) {
     createNotification({
@@ -499,41 +561,89 @@ function notificarReservaPendiente(o: { approvalId: string; userName: string; ti
     });
   }
 }
-// Bloque D: al liberar una unidad por una vía distinta a rechazo/timeout (/liberar, /unassign,
-// PATCH estado→Disponible), cancela su solicitud de reserva pendiente para no dejarla huérfana
-// (quedaría 'pendiente' para siempre, ya que el checker de timeout solo mira unidades Reservado).
-// 'cancelado' ≠ 'vencido': vencido = expiró el plazo de 72h; cancelado = interrumpida por otra vía.
-async function cancelarSolicitudReservaPendiente(unitId: string): Promise<void> {
+
+// datos llega como objeto (JSONB) o string según el driver/ruta: normalizar.
+function datosDeSolicitud(ar: { datos?: unknown }): Record<string, unknown> | null {
+  const d = ar.datos;
+  if (d == null) return null;
+  if (typeof d === 'string') { try { return JSON.parse(d) as Record<string, unknown>; } catch { return null; } }
+  return d as Record<string, unknown>;
+}
+
+// ¿La unidad sigue reservada PARA EL CLIENTE de la solicitud? Si avanzó (Promesado/
+// Escriturado), se liberó o cambió de cliente, la solicitud ya no tiene nada que decidir:
+// rechazarla o dejarla vencer NO debe liberar la unidad. Las solicitudes previas a este
+// cambio no traen clienteId: para ellas basta con que la unidad siga Reservada.
+function reservaSigueVigente(u: { estado: string; cliente_id: string | null } | undefined, datos: Record<string, unknown> | null): boolean {
+  if (!u || u.estado !== 'Reservado') return false;
+  const clienteId = datos?.clienteId as string | null | undefined;
+  return !clienteId || u.cliente_id === clienteId;
+}
+
+// Solicitud de reserva pendiente de una unidad (como mucho hay una: la crea la transición
+// a Reservado y la cierra cualquier salida de ese estado).
+async function solicitudReservaPendiente(q: Db, unitId: string): Promise<{ id: string; solicitado_por: string } | undefined> {
   await ensureApprovalsTable();
-  await db.prepare(`UPDATE approval_requests SET estado='cancelado', resuelto_at=? WHERE unit_id=? AND tipo='reserva' AND estado='pendiente'`)
+  return await q.prepare(`SELECT id, solicitado_por FROM approval_requests WHERE unit_id = ? AND tipo = 'reserva' AND estado = 'pendiente' LIMIT 1`)
+    .get(unitId) as { id: string; solicitado_por: string } | undefined;
+}
+
+// Una reasignación solo existe mientras la reserva que reemplaza siga pendiente: cuando
+// esa reserva se resuelve por cualquier vía, las reasignaciones pendientes se cancelan.
+async function cancelarReasignacionesPendientes(q: Db, unitId: string): Promise<void> {
+  await q.prepare(`UPDATE approval_requests SET estado='cancelado', resuelto_at=? WHERE unit_id=? AND tipo='reasignacion' AND estado='pendiente'`)
     .run(new Date().toISOString(), unitId);
+}
+
+// Bloque D: al liberar una unidad por una vía distinta a rechazo/timeout (/liberar, /unassign,
+// PATCH estado→Disponible, vencimiento normal), cancela su solicitud de reserva pendiente
+// para no dejarla huérfana.
+// 'cancelado' ≠ 'vencido': vencido = expiró el plazo de 72h; cancelado = interrumpida por otra vía.
+async function cancelarSolicitudReservaPendiente(unitId: string, q: Db = db): Promise<void> {
+  await ensureApprovalsTable();
+  await q.prepare(`UPDATE approval_requests SET estado='cancelado', resuelto_at=? WHERE unit_id=? AND tipo='reserva' AND estado='pendiente'`)
+    .run(new Date().toISOString(), unitId);
+  await cancelarReasignacionesPendientes(q, unitId);
 }
 
 // Bloque D: libera unidades cuya solicitud de aprobación de reserva (tipo='reserva',
 // pendiente) superó horas_solicitud_aprobacion_reserva (72h por defecto) sin resolverse.
 // Deadline computado desde solicitado_at + config — no requiere columna nueva.
+// También barre las solicitudes que quedaron sin objeto (la unidad ya no está reservada
+// para ese cliente): se cancelan sin tocar la unidad.
 export async function checkAprobacionesReservaVencidas() {
   try {
+    await ensureApprovalsTable();
     const nowMs = Date.now();
     const pend = await db.prepare(`
-      SELECT ar.id, ar.unit_id, ar.solicitado_por, ar.solicitado_at,
+      SELECT ar.id, ar.unit_id, ar.solicitado_por, ar.solicitado_at, ar.datos,
              pc.horas_solicitud_aprobacion_reserva AS horas
       FROM approval_requests ar
-      JOIN units u ON u.id = ar.unit_id
       LEFT JOIN project_configs pc ON pc.project_id = ar.project_id
-      WHERE ar.tipo = 'reserva' AND ar.estado = 'pendiente' AND u.estado = 'Reservado'
-    `).all() as Array<{ id: string; unit_id: string; solicitado_por: string; solicitado_at: string; horas: number | null }>;
+      WHERE ar.tipo = 'reserva' AND ar.estado = 'pendiente'
+    `).all() as Array<{ id: string; unit_id: string; solicitado_por: string; solicitado_at: string; datos: unknown; horas: number | null }>;
 
     for (const ar of pend) {
       const horas = ar.horas ?? 72;
       const deadlineMs = new Date(ar.solicitado_at).getTime() + horas * 60 * 60 * 1000;
-      if (nowMs <= deadlineMs) continue;
-      const info = await liberarUnidad(ar.unit_id, 'Aprobación de reserva vencida');
-      await db.prepare(`UPDATE approval_requests SET estado='vencido', resuelto_at=? WHERE id=?`)
-        .run(new Date().toISOString(), ar.id);
-      const suf = info?.cliente_nombre ? ` (${info.cliente_nombre})` : '';
-      createNotification({ paraUserId: ar.solicitado_por, titulo: 'Reserva liberada', mensaje: `La solicitud de reserva de ${info?.type ?? 'unidad'} ${info?.numero ?? ''}${suf} venció sin aprobación (${horas}h) y la unidad fue liberada`, tipo: 'error', linkView: 'inventory', relatedId: ar.unit_id });
-      createNotification({ paraRol: 'Supervisor', titulo: 'Solicitud de reserva vencida', mensaje: `${info?.type ?? 'Unidad'} ${info?.numero ?? ''}${suf} se liberó por no resolverse en ${horas}h`, tipo: 'warning', linkView: 'inventory', relatedId: ar.unit_id });
+      const liberada = await withTx(async (tx) => {
+        const u = await tx.prepare('SELECT estado, cliente_id FROM units WHERE id = ? FOR UPDATE').get(ar.unit_id) as { estado: string; cliente_id: string | null } | undefined;
+        if (!reservaSigueVigente(u, datosDeSolicitud(ar))) {
+          const c = await tx.prepare(`UPDATE approval_requests SET estado='cancelado', resuelto_at=? WHERE id=? AND estado='pendiente'`).run(new Date().toISOString(), ar.id);
+          if (c.changes) await cancelarReasignacionesPendientes(tx, ar.unit_id);
+          return null;
+        }
+        if (nowMs <= deadlineMs) return null;
+        // Reclamar la solicitud antes de liberar: si otro proceso ya la resolvió, no se toca la unidad.
+        const c = await tx.prepare(`UPDATE approval_requests SET estado='vencido', resuelto_at=? WHERE id=? AND estado='pendiente'`).run(new Date().toISOString(), ar.id);
+        if (!c.changes) return null;
+        await cancelarReasignacionesPendientes(tx, ar.unit_id);
+        return await liberarUnidad(ar.unit_id, 'Aprobación de reserva vencida', tx);
+      });
+      if (!liberada) continue;
+      const suf = liberada.cliente_nombre ? ` (${liberada.cliente_nombre})` : '';
+      createNotification({ paraUserId: ar.solicitado_por, titulo: 'Reserva liberada', mensaje: `La solicitud de reserva de ${liberada.type} ${liberada.numero}${suf} venció sin aprobación (${horas}h) y la unidad fue liberada`, tipo: 'error', linkView: 'inventory', relatedId: ar.unit_id });
+      createNotification({ paraRol: 'Supervisor', titulo: 'Solicitud de reserva vencida', mensaje: `${liberada.type} ${liberada.numero}${suf} se liberó por no resolverse en ${horas}h`, tipo: 'warning', linkView: 'inventory', relatedId: ar.unit_id });
     }
     if (pend.length) console.log(`[checkAprobacionesReservaVencidas] revisadas ${pend.length} solicitud(es) de reserva pendientes`);
   } catch (err) {
@@ -581,6 +691,7 @@ export async function checkReservasVencidas() {
 
     for (const u of expired) {
       await liberarUnidad(u.id, 'Vencimiento');
+      await cancelarSolicitudReservaPendiente(u.id); // no dejar la solicitud huérfana
       const clienteSuffix = u.cliente_nombre ? ` (${u.cliente_nombre})` : '';
       if (u.reserva_vendedor_id) {
         createNotification({ paraUserId: u.reserva_vendedor_id, titulo: 'Reserva vencida', mensaje: `La reserva de ${u.type} ${u.numero}${clienteSuffix} ha vencido y fue liberada automáticamente`, tipo: 'error', linkView: 'inventory', relatedId: u.id });
@@ -1639,6 +1750,142 @@ async function getProjectDiscountConfig(projectId: string): Promise<{
 
 // ── 5. Solicitudes de Descuento ──────────────────────────────────────────────
 
+// ── Descuento de cliente en Unit Detail ──────────────────────────────────────
+// En Unit Detail el descuento de cada unidad es un % sobre su precio de lista ORIGINAL
+// (precio_lista_original), guardado en descuento_cliente. Si no hay override de cliente,
+// rige el descuento implícito del Price Manager (lista vigente vs original). Estas
+// funciones replican EXACTAMENTE lo que hace la pantalla (descuentoVigenteUnidad y
+// totalPrecioVentaNuevo en UnitDetail.tsx) para que el backend decida y recalcule igual.
+type FilaPrecioUnidad = {
+  id: string; type: string; numero: string; project_id: string;
+  precio_lista: unknown; precio_lista_original: unknown; descuento_cliente: unknown;
+  aplica_bono_pie: unknown; bodegas: unknown; estacionamientos: unknown;
+};
+/** Columnas de precio/descuento que leen los helpers (opcionales: aceptan una fila cruda de units). */
+type ColsDescuento = { precio_lista?: unknown; precio_lista_original?: unknown; descuento_cliente?: unknown };
+const numONull = (v: unknown): number | null => (v == null || v === '' ? null : Number(v));
+const r2 = (v: number) => Math.round(v * 100) / 100;
+
+function descuentoPMDeFila(u: ColsDescuento): number {
+  const pl = numONull(u.precio_lista);
+  const plo = numONull(u.precio_lista_original);
+  return (plo && pl && plo !== pl) ? Math.round((1 - pl / plo) * 100 * 10) / 10 : 0;
+}
+function descuentoVigenteDeFila(u: ColsDescuento): number {
+  const dc = numONull(u.descuento_cliente);
+  return dc != null && dc > 0 ? dc : descuentoPMDeFila(u);
+}
+function precioBaseDeFila(u: ColsDescuento): number {
+  return numONull(u.precio_lista_original) ?? numONull(u.precio_lista) ?? 0;
+}
+/** Precio al que se vende la unidad con un descuento total `dcto` (antes del bono pie). */
+function precioConDescuentoDeFila(u: ColsDescuento, dcto: number): number {
+  return r2(precioBaseDeFila(u) * (1 - dcto / 100));
+}
+/**
+ * El mismo descuento expresado sobre el precio de lista VIGENTE: es la base del Cotizador y
+ * de las bandas de aprobación (JefeSala / Supervisor). El descuento del Price Manager ya
+ * está en el precio de lista, así que no cuenta como descuento a aprobar.
+ */
+function descuentoSobreListaVigente(u: ColsDescuento, dcto: number): number {
+  const pl = numONull(u.precio_lista) ?? 0;
+  if (!(pl > 0)) return 0;
+  return Math.round(((pl - precioConDescuentoDeFila(u, dcto)) / pl) * 10000) / 100;
+}
+const listaDeFila = (v: unknown): string[] => {
+  try { const a = Array.isArray(v) ? v : JSON.parse((v as string) || '[]'); return (a as unknown[]).map(String); } catch { return []; }
+};
+const COLS_PRECIO = 'id, type, numero, project_id, precio_lista, precio_lista_original, descuento_cliente, aplica_bono_pie, bodegas, estacionamientos';
+
+/**
+ * Recalcula precio_venta de una unidad "cabecera" (normalmente el departamento): suma el
+ * valor total (con bono pie si aplica) de ella y de sus bodegas/estacionamientos vinculados,
+ * igual que el "Total Precio de Venta" de Unit Detail. Se usa cuando el backend decide el
+ * descuento (solicitud creada, aprobada o descartada) y el precio que mandó el cliente ya no
+ * sirve.
+ */
+async function recalcularPrecioVenta(q: Db, cabecera: FilaPrecioUnidad): Promise<void> {
+  const cfg = await q.prepare('SELECT bono_pie_pct FROM project_configs WHERE project_id = ?').get(cabecera.project_id) as { bono_pie_pct: unknown } | undefined;
+  // Sin fila de config la pantalla usa bono 0 (no el default 10 de getProjectDiscountConfig).
+  const bonoPct = cfg ? (numONull(cfg.bono_pie_pct) ?? 0) : 0;
+  const bodegas = listaDeFila(cabecera.bodegas);
+  const estacs = listaDeFila(cabecera.estacionamientos);
+  const vinculadas = (bodegas.length || estacs.length)
+    ? (await q.prepare(`SELECT ${COLS_PRECIO} FROM units WHERE project_id = ? AND type IN ('Bodega', 'Estacionamiento')`).all(cabecera.project_id) as FilaPrecioUnidad[])
+        .filter(u => (u.type === 'Bodega' && bodegas.includes(String(u.numero))) || (u.type === 'Estacionamiento' && estacs.includes(String(u.numero))))
+    : [];
+  const valor = (u: FilaPrecioUnidad) => r2(calcResumenUnidad({
+    precioListaOriginal: precioBaseDeFila(u), dctoPct: descuentoVigenteDeFila(u), bonoPct, aplicaBono: Number(u.aplica_bono_pie) === 1 || u.aplica_bono_pie === true,
+  }).valorTotal);
+  const total = r2([cabecera, ...vinculadas].reduce((acc, u) => acc + valor(u), 0));
+  const precioVenta = total > 0 ? total : (numONull(cabecera.precio_lista) ?? 0);
+  await q.prepare('UPDATE units SET precio_venta = ? WHERE id = ?').run(precioVenta, cabecera.id);
+}
+
+/**
+ * Recalcula los precios de venta que dependen del descuento de una unidad. Igual que la
+ * pantalla: un depto (o una unidad suelta) guarda su propio total; una bodega/estac
+ * VINCULADA no tiene precio propio que mantener, su valor vive en el total del depto.
+ */
+async function recalcularPrecioVentaAfectado(q: Db, unitId: string): Promise<void> {
+  const u = await q.prepare(`SELECT ${COLS_PRECIO} FROM units WHERE id = ?`).get(unitId) as FilaPrecioUnidad | undefined;
+  if (!u) return;
+  if (u.type === 'Bodega' || u.type === 'Estacionamiento') {
+    const col = u.type === 'Bodega' ? 'bodegas' : 'estacionamientos';
+    const deptos = (await q.prepare(`SELECT ${COLS_PRECIO} FROM units WHERE project_id = ? AND type = 'Departamento'`).all(u.project_id) as FilaPrecioUnidad[])
+      .filter(d => listaDeFila(d[col]).includes(String(u.numero)));
+    if (deptos.length > 0) {
+      for (const d of deptos) await recalcularPrecioVenta(q, d);
+      return;
+    }
+  }
+  await recalcularPrecioVenta(q, u);
+}
+
+/**
+ * Una solicitud de descuento de Unit Detail se resolvió (aprobada, rechazada o cancelada):
+ * la unidad deja de estar "pendiente". Si se aprobó, recién ahora se aplica el descuento
+ * pedido y se recalculan los precios. Solo actúa si la unidad sigue esperando ESA solicitud
+ * (las del Cotizador nunca marcan la unidad, y una unidad liberada o reasignada ya la soltó).
+ */
+async function resolverDescuentoEnUnidad(q: Db, dr: Record<string, unknown>, aprobado: boolean): Promise<void> {
+  const u = await q.prepare(`SELECT ${COLS_PRECIO}, descuento_pendiente, descuento_solicitud_id FROM units WHERE id = ? FOR UPDATE`).get(dr.unit_id as string) as
+    (FilaPrecioUnidad & { descuento_pendiente: unknown; descuento_solicitud_id: string | null }) | undefined;
+  if (!u || Number(u.descuento_pendiente) !== 1 || u.descuento_solicitud_id !== dr.id) return;
+  if (aprobado) {
+    // El % total pedido se reconstruye del precio solicitado (precio_solicitado = base × (1 − d)).
+    const dcto = Math.round(descuentoDesdePrecio(precioBaseDeFila(u), Number(dr.precio_solicitado)) * 10000) / 10000;
+    await q.prepare('UPDATE units SET descuento_cliente = ?, descuento_pct = ?, descuento_pendiente = 0, updated_at = ? WHERE id = ?')
+      .run(dcto, dcto, new Date().toISOString(), u.id);
+    await recalcularPrecioVentaAfectado(q, u.id);
+  } else {
+    await q.prepare('UPDATE units SET descuento_pendiente = 0, updated_at = ? WHERE id = ?').run(new Date().toISOString(), u.id);
+  }
+}
+
+/**
+ * ¿Ya hay una aprobación que cubra este descuento? Por ejemplo, el vendedor cargó en Unit
+ * Detail la cotización cuyo descuento ya le aprobaron. Cuenta solo una solicitud APROBADA
+ * para esta unidad, de al menos ese %, y creada durante la ocupación vigente (no la de un
+ * cliente anterior).
+ */
+async function descuentoYaAprobado(q: Db, u: Record<string, unknown>, descuentoSobreLista: number): Promise<boolean> {
+  type Hist = { fechaInicio?: string; fechaFin?: string };
+  const hist = (() => { try { return JSON.parse((u.historial_ocupacion as string) || '[]') as Hist[]; } catch { return [] as Hist[]; } })();
+  const desde = [...hist].reverse().find(h => !h.fechaFin)?.fechaInicio;
+  const rows = await q.prepare(`SELECT descuento_pct, created_at FROM discount_requests WHERE unit_id = ? AND estado = 'Aprobado'`)
+    .all(u.id as string) as Array<{ descuento_pct: unknown; created_at: unknown }>;
+  return rows.some(r => Number(r.descuento_pct) + 0.005 >= descuentoSobreLista
+    && (!desde || new Date(String(r.created_at)).getTime() >= new Date(desde).getTime()));
+}
+
+/** Cancela la solicitud de descuento que una unidad tenga pendiente (al liberarla, reasignarla o al aplicar Admin otro descuento). */
+async function cancelarDescuentoPendienteDeUnidad(q: Db, unitId: string): Promise<void> {
+  await q.prepare(`UPDATE discount_requests SET estado = 'Cancelado', updated_at = ?
+    WHERE id = (SELECT descuento_solicitud_id FROM units WHERE id = ? AND descuento_pendiente = 1)
+      AND estado IN ('Pendiente', 'AprobadoJefe')`).run(new Date().toISOString(), unitId);
+}
+
 // Create discount request
 app.post('/api/discount-requests', requireAuth, requireRole('Admin', 'JefeSala', 'Supervisor', 'Ventas'), bloquearSiTerminado(desdeBody('projectId')), async (req, res) => {
   const { projectId, unitId, unitNumero, precioSolicitado, cotizacionId } = req.body as Record<string, unknown>;
@@ -1719,11 +1966,12 @@ app.get('/api/discount-requests/:id', requireAuth, async (req, res) => {
   res.json(row);
 });
 
-// Approve discount request
+// Approve discount request. El cambio de estado es condicional (WHERE estado = el leído):
+// dos aprobaciones simultáneas no pueden avanzar la misma solicitud dos veces, y el efecto
+// sobre la unidad (descuento de Unit Detail) va en la misma transacción.
 app.post('/api/discount-requests/:id/approve', requireAuth, requireRole('Admin', 'JefeSala', 'Supervisor'), bloquearSiTerminado(desdeTabla('discount_requests')), async (req, res) => {
   const userId = (req as AuthenticatedRequest).userId;
   const userRole = (req as AuthenticatedRequest).userRole;
-  const { motivo } = req.body as { motivo?: string };
   const now = new Date().toISOString();
 
   const dr = await db.prepare('SELECT * FROM discount_requests WHERE id = ?')
@@ -1731,82 +1979,51 @@ app.post('/api/discount-requests/:id/approve', requireAuth, requireRole('Admin',
   if (!dr) { res.status(404).json({ error: 'Solicitud no encontrada' }); return; }
 
   // IDOR: JefeSala/Supervisor solo aprueban en proyectos asignados (Admin: todos).
-  if (userRole !== 'Admin') {
-    const approver = await getUserById(userId);
-    if (!approver || !approver.assignedProjectIds.includes(dr.project_id as string)) {
-      res.status(403).json({ error: 'No tienes permiso sobre este proyecto' });
-      return;
-    }
+  if (!(await puedeOperarProyecto(userId, userRole, dr.project_id as string))) {
+    res.status(403).json({ error: 'No tienes permiso sobre este proyecto' });
+    return;
   }
 
   const fullCfg = await getProjectDiscountConfig(dr.project_id as string);
-  const discountCfg = { jefeMaxPct: fullCfg.jefeMaxPct, supervisorMaxPct: fullCfg.supervisorMaxPct };
-
   const descuentoPct = dr.descuento_pct as number;
+  const estadoLeido = dr.estado as string;
+
+  // Decidir la transición según rol y banda.
   let newEstado = '';
-
+  let campos = '';
   if (userRole === 'Admin') {
-    if (!['Pendiente', 'AprobadoJefe'].includes(dr.estado as string)) {
-      res.status(409).json({ error: 'La solicitud ya fue resuelta o cancelada' });
-      return;
-    }
-    newEstado = 'Aprobado';
-    await db.prepare(`
-      UPDATE discount_requests SET estado = 'Aprobado',
-        aprobado_supervisor_id = ?, aprobado_supervisor_at = ?, updated_at = ?
-      WHERE id = ?
-    `).run(userId, now, now, req.params.id);
-
+    if (!['Pendiente', 'AprobadoJefe'].includes(estadoLeido)) { res.status(409).json({ error: 'La solicitud ya fue resuelta o cancelada' }); return; }
+    newEstado = 'Aprobado'; campos = 'aprobado_supervisor_id = ?, aprobado_supervisor_at = ?';
   } else if (userRole === 'JefeSala') {
-    if (dr.estado !== 'Pendiente') {
-      res.status(409).json({ error: 'La solicitud ya fue procesada' });
-      return;
-    }
-    if (descuentoPct <= discountCfg.jefeMaxPct) {
-      // Banda 1: JefeSala aprueba directamente
-      newEstado = 'Aprobado';
-      await db.prepare(`
-        UPDATE discount_requests SET estado = 'Aprobado',
-          aprobado_jefe_id = ?, aprobado_jefe_at = ?, updated_at = ?
-        WHERE id = ?
-      `).run(userId, now, now, req.params.id);
-    } else if (descuentoPct <= discountCfg.supervisorMaxPct) {
-      // Banda 2: pasa a Supervisor
-      newEstado = 'AprobadoJefe';
-      await db.prepare(`
-        UPDATE discount_requests SET estado = 'AprobadoJefe',
-          aprobado_jefe_id = ?, aprobado_jefe_at = ?, updated_at = ?
-        WHERE id = ?
-      `).run(userId, now, now, req.params.id);
-      // Notify supervisors
-      createNotification({
-        paraRol: 'Supervisor',
-        titulo: 'Solicitud visada por Jefe — requiere aprobación',
-        mensaje: `Descuento ${descuentoPct.toFixed(1)}% en unidad ${dr.unit_numero} visado por JefeSala. Pendiente tu aprobación.`,
-        tipo: 'warning',
-        linkView: 'approvals',
-        relatedId: req.params.id,
-      });
-    } else {
-      res.status(400).json({ error: 'Descuento supera el límite permitido para este rol' });
-      return;
-    }
-
+    if (estadoLeido !== 'Pendiente') { res.status(409).json({ error: 'La solicitud ya fue procesada' }); return; }
+    if (descuentoPct <= fullCfg.jefeMaxPct) { newEstado = 'Aprobado'; campos = 'aprobado_jefe_id = ?, aprobado_jefe_at = ?'; }      // Banda 1
+    else if (descuentoPct <= fullCfg.supervisorMaxPct) { newEstado = 'AprobadoJefe'; campos = 'aprobado_jefe_id = ?, aprobado_jefe_at = ?'; } // Banda 2
+    else { res.status(400).json({ error: 'Descuento supera el límite permitido para este rol' }); return; }
   } else if (userRole === 'Supervisor') {
-    if (dr.estado !== 'AprobadoJefe') {
-      res.status(400).json({ error: 'La solicitud debe estar en estado AprobadoJefe' });
-      return;
-    }
-    newEstado = 'Aprobado';
-    await db.prepare(`
-      UPDATE discount_requests SET estado = 'Aprobado',
-        aprobado_supervisor_id = ?, aprobado_supervisor_at = ?, updated_at = ?
-      WHERE id = ?
-    `).run(userId, now, now, req.params.id);
+    if (estadoLeido !== 'AprobadoJefe') { res.status(400).json({ error: 'La solicitud debe estar en estado AprobadoJefe' }); return; }
+    newEstado = 'Aprobado'; campos = 'aprobado_supervisor_id = ?, aprobado_supervisor_at = ?';
   }
 
+  const aplicado = await withTx(async (tx) => {
+    const r = await tx.prepare(`UPDATE discount_requests SET estado = ?, ${campos}, updated_at = ? WHERE id = ? AND estado = ?`)
+      .run(newEstado, userId, now, now, req.params.id, estadoLeido);
+    if (!r.changes) return false;
+    if (newEstado === 'Aprobado') await resolverDescuentoEnUnidad(tx, dr, true);
+    return true;
+  });
+  if (!aplicado) { res.status(409).json({ error: 'La solicitud ya fue resuelta o cancelada' }); return; }
+
+  if (newEstado === 'AprobadoJefe') {
+    createNotification({
+      paraRol: 'Supervisor',
+      titulo: 'Solicitud visada por Jefe — requiere aprobación',
+      mensaje: `Descuento ${descuentoPct.toFixed(1)}% en unidad ${dr.unit_numero} visado por JefeSala. Pendiente tu aprobación.`,
+      tipo: 'warning',
+      linkView: 'approvals',
+      relatedId: req.params.id,
+    });
+  }
   if (newEstado === 'Aprobado') {
-    // Notify vendedor
     createNotification({
       paraUserId: dr.vendedor_id as string,
       titulo: '✓ Descuento aprobado',
@@ -1817,13 +2034,11 @@ app.post('/api/discount-requests/:id/approve', requireAuth, requireRole('Admin',
     });
   }
 
-  if (newEstado) {
-    const userName = (await getUserById(userId))?.name || '';
-    createAuditLog(userId, userName, userRole, `Aprobación descuento (${newEstado})`, 'Discount', req.params.id,
-      `Descuento ${(dr.descuento_pct as number).toFixed(1)}% en unidad ${dr.unit_numero} → ${newEstado}`);
-  }
+  const userName = (await getUserById(userId))?.name || '';
+  createAuditLog(userId, userName, userRole, `Aprobación descuento (${newEstado})`, 'Discount', req.params.id,
+    `Descuento ${(dr.descuento_pct as number).toFixed(1)}% en unidad ${dr.unit_numero} → ${newEstado}`);
   const updated = await db.prepare('SELECT * FROM discount_requests WHERE id = ?').get(req.params.id);
-  res.json({ ok: true, estado: newEstado || dr.estado, dr: updated });
+  res.json({ ok: true, estado: newEstado, dr: updated });
 });
 
 // Reject discount request
@@ -1838,24 +2053,22 @@ app.post('/api/discount-requests/:id/reject', requireAuth, requireRole('Admin', 
   if (!dr) { res.status(404).json({ error: 'No encontrado' }); return; }
 
   // IDOR: JefeSala/Supervisor solo rechazan en proyectos asignados (Admin: todos).
-  if (userRole !== 'Admin') {
-    const approver = await getUserById(userId);
-    if (!approver || !approver.assignedProjectIds.includes(dr.project_id as string)) {
-      res.status(403).json({ error: 'No tienes permiso sobre este proyecto' });
-      return;
-    }
-  }
-
-  if (!['Pendiente', 'AprobadoJefe'].includes(dr.estado as string)) {
-    res.status(409).json({ error: 'La solicitud ya fue resuelta o cancelada' });
+  if (!(await puedeOperarProyecto(userId, userRole, dr.project_id as string))) {
+    res.status(403).json({ error: 'No tienes permiso sobre este proyecto' });
     return;
   }
 
-  await db.prepare(`
-    UPDATE discount_requests SET estado = 'Rechazado',
-      rechazado_por_id = ?, rechazado_por_at = ?, rechazo_motivo = ?, updated_at = ?
-    WHERE id = ?
-  `).run(userId, now, motivo || '', now, req.params.id);
+  const aplicado = await withTx(async (tx) => {
+    const r = await tx.prepare(`
+      UPDATE discount_requests SET estado = 'Rechazado',
+        rechazado_por_id = ?, rechazado_por_at = ?, rechazo_motivo = ?, updated_at = ?
+      WHERE id = ? AND estado IN ('Pendiente', 'AprobadoJefe')
+    `).run(userId, now, motivo || '', now, req.params.id);
+    if (!r.changes) return false;
+    await resolverDescuentoEnUnidad(tx, dr, false);
+    return true;
+  });
+  if (!aplicado) { res.status(409).json({ error: 'La solicitud ya fue resuelta o cancelada' }); return; }
 
   const userName = (await getUserById(userId))?.name || '';
   createAuditLog(userId, userName, userRole, 'Rechazo descuento', 'Discount', req.params.id,
@@ -1874,16 +2087,22 @@ app.post('/api/discount-requests/:id/reject', requireAuth, requireRole('Admin', 
   res.json({ ok: true });
 });
 
-// Cancel discount request (vendedor only)
+// Cancel discount request (vendedor only). Solo mientras siga pendiente: una solicitud ya
+// aprobada o rechazada queda como registro de esa decisión.
 app.post('/api/discount-requests/:id/cancel', requireAuth, bloquearSiTerminado(desdeTabla('discount_requests')), async (req, res) => {
   const userId = (req as AuthenticatedRequest).userId;
   const now = new Date().toISOString();
-  const result = await db.prepare(
-    `UPDATE discount_requests SET estado = 'Cancelado', updated_at = ? WHERE id = ? AND vendedor_id = ?`
-  ).run(now, req.params.id, userId);
-  if (result.changes === 0) {
-    res.status(404).json({ error: 'No encontrado o sin permisos' }); return;
-  }
+  const dr = await db.prepare('SELECT * FROM discount_requests WHERE id = ? AND vendedor_id = ?')
+    .get(req.params.id, userId) as Record<string, unknown> | undefined;
+  if (!dr) { res.status(404).json({ error: 'No encontrado o sin permisos' }); return; }
+  const aplicado = await withTx(async (tx) => {
+    const r = await tx.prepare(`UPDATE discount_requests SET estado = 'Cancelado', updated_at = ? WHERE id = ? AND estado IN ('Pendiente', 'AprobadoJefe')`)
+      .run(now, req.params.id);
+    if (!r.changes) return false;
+    await resolverDescuentoEnUnidad(tx, dr, false);
+    return true;
+  });
+  if (!aplicado) { res.status(409).json({ error: 'La solicitud ya fue resuelta: no se puede cancelar' }); return; }
   res.json({ ok: true });
 });
 
@@ -1901,20 +2120,48 @@ async function ensureApprovalsTable() {
   approvalsTableReady = true;
 }
 
-// Crear solicitud (cualquier rol autenticado)
-app.post('/api/approval-requests', requireAuth, bloquearSiTerminado(desdeBody('projectId')), async (req, res) => {
+// Acceso por proyecto a las solicitudes: Admin ve y resuelve todas; el resto solo las de sus
+// proyectos asignados. Se aplica SIEMPRE (no depende de ENFORCE_PROJECT_ACCESS), igual que
+// en los descuentos: resolver una solicitud cambia datos comerciales de otro proyecto.
+async function puedeOperarProyecto(userId: string, userRole: string, projectId: string | null | undefined): Promise<boolean> {
+  if (userRole === 'Admin') return true;
+  if (!projectId) return false;
+  const u = await getUserById(userId);
+  return !!u && u.assignedProjectIds.includes(projectId);
+}
+
+// Crear solicitud. Por API solo se crean solicitudes de cronograma: las de reserva y
+// reasignación las genera el propio backend al reservar/reasignar (si se pudieran crear a
+// mano, rechazar una 'reserva' inventada liberaría la unidad de otro vendedor).
+const ACCIONES_CRONOGRAMA = ['agregar', 'eliminar', 'modificar'];
+app.post('/api/approval-requests', requireAuth, requireRole('Admin', 'JefeSala', 'Supervisor', 'Ventas'), bloquearSiTerminado(desdeBody('projectId')), async (req, res) => {
   await ensureApprovalsTable();
-  const { tipo, unitId, projectId, descripcion, datos } = req.body as Record<string, unknown>;
-  if (!tipo) { res.status(400).json({ error: 'tipo requerido' }); return; }
+  const { tipo, unitId, descripcion, datos } = req.body as Record<string, unknown>;
+  if (tipo !== 'cronograma_pago') { res.status(400).json({ error: "tipo no admitido: solo 'cronograma_pago'" }); return; }
+  const d = datos as { accion?: unknown; pago?: unknown } | null | undefined;
+  if (!unitId || typeof unitId !== 'string' || !d || !ACCIONES_CRONOGRAMA.includes(d.accion as string) || !d.pago || typeof d.pago !== 'object') {
+    res.status(400).json({ error: 'Solicitud de cronograma incompleta (unitId, datos.accion y datos.pago son obligatorios)' });
+    return;
+  }
   const userId = (req as AuthenticatedRequest).userId;
+  const userRole = (req as AuthenticatedRequest).userRole;
+  // El proyecto y el cliente salen de la UNIDAD, no del body: así no se puede declarar un
+  // proyecto propio para una unidad ajena.
+  const unit = await db.prepare('SELECT id, project_id, cliente_id FROM units WHERE id = ?').get(unitId) as { id: string; project_id: string; cliente_id: string | null } | undefined;
+  if (!unit) { res.status(404).json({ error: 'Unidad no encontrada' }); return; }
+  if (!(await puedeOperarProyecto(userId, userRole, unit.project_id))) {
+    res.status(403).json({ error: 'No tienes permiso sobre este proyecto' });
+    return;
+  }
   const user = await getUserById(userId);
   const id = crypto.randomUUID();
+  // clienteId fija para qué ocupación se pidió el cambio: si la unidad se libera o cambia de
+  // cliente antes de resolverla, la aprobación ya no la aplica (ver aprobar).
+  const datosGuardados = { ...(d as Record<string, unknown>), clienteId: unit.cliente_id };
   await db.prepare(`
     INSERT INTO approval_requests (id, tipo, estado, solicitado_por, solicitado_nombre, unit_id, project_id, descripcion, datos)
     VALUES (?, ?, 'pendiente', ?, ?, ?, ?, ?, ?)
-  `).run(id, tipo as string, userId, user?.name || '', (unitId as string) ?? null,
-         (projectId as string) ?? null, (descripcion as string) ?? null,
-         datos != null ? JSON.stringify(datos) : null);
+  `).run(id, tipo, userId, user?.name || '', unit.id, unit.project_id, (descripcion as string) ?? null, JSON.stringify(datosGuardados));
   createNotification({
     paraRol: 'Supervisor', titulo: 'Nueva solicitud de aprobación',
     mensaje: `${user?.name || 'Usuario'}: ${(descripcion as string) || tipo}`,
@@ -1923,73 +2170,168 @@ app.post('/api/approval-requests', requireAuth, bloquearSiTerminado(desdeBody('p
   res.json({ id, estado: 'pendiente' });
 });
 
-// Listar solicitudes (solo Admin/Supervisor), filtro opcional ?tipo= y ?estado=
+// Listar solicitudes (solo Admin/Supervisor), filtro opcional ?tipo= y ?estado=.
+// Supervisor solo ve las de sus proyectos asignados.
 app.get('/api/approval-requests', requireAuth, requireRole('Admin', 'Supervisor'), async (req, res) => {
   await ensureApprovalsTable();
+  const userId = (req as AuthenticatedRequest).userId;
+  const userRole = (req as AuthenticatedRequest).userRole;
   const { tipo, estado } = req.query as Record<string, string>;
   let sql = 'SELECT * FROM approval_requests WHERE 1=1';
   const params: string[] = [];
   if (tipo) { sql += ' AND tipo = ?'; params.push(tipo); }
   if (estado) { sql += ' AND estado = ?'; params.push(estado); }
   sql += ' ORDER BY solicitado_at DESC';
-  const rows = await db.prepare(sql).all(...params);
-  res.json(rows);
+  const rows = await db.prepare(sql).all(...params) as Array<{ project_id: string | null }>;
+  if (userRole === 'Admin') { res.json(rows); return; }
+  const asignados = (await getUserById(userId))?.assignedProjectIds ?? [];
+  res.json(rows.filter(r => r.project_id != null && asignados.includes(r.project_id)));
 });
 
-// Aprobar: marca aprobada y APLICA el cambio (cronograma_pago → plan_pagos de la unidad)
+// Aprobar / rechazar una solicitud genérica. Todo ocurre en UNA transacción con la fila de
+// la solicitud bloqueada (FOR UPDATE): dos resoluciones simultáneas no pueden aplicar el
+// efecto dos veces, y el efecto sobre la unidad es atómico con el cambio de estado.
+//  - reserva:        aprobar → sigue Reservada; rechazar → libera la unidad.
+//  - reasignacion:   aprobar → la unidad pasa al cliente nuevo y la reserva anterior se cancela;
+//                    rechazar → no cambia nada.
+//  - cronograma_pago: aprobar → aplica el cambio a plan_pagos.
+// Si la unidad ya no está en la situación que la solicitud supone (avanzó, se liberó o
+// cambió de cliente), la solicitud se cierra como 'cancelado' SIN tocar la unidad y se
+// responde 409.
+type ResolucionSolicitud =
+  | { status: 200; ar: Record<string, unknown>; estado: string; extra?: { reemplazadaPor?: string; reservaAnteriorDe?: string; unidad?: string } }
+  | { status: 403 | 404 | 409; error: string };
+
+const SIN_PERMISO_PROYECTO = 'No tienes permiso sobre este proyecto';
+
+const SOLICITUD_SIN_OBJETO = 'La unidad ya no está en la situación de esta solicitud (avanzó, se liberó o cambió de cliente). La solicitud se cerró sin modificar la unidad.';
+
+async function cerrarSinObjeto(tx: Db, ar: Record<string, unknown>): Promise<ResolucionSolicitud> {
+  const now = new Date().toISOString();
+  await tx.prepare(`UPDATE approval_requests SET estado='cancelado', resuelto_at=? WHERE id=?`).run(now, ar.id as string);
+  if (ar.tipo === 'reserva' && ar.unit_id) await cancelarReasignacionesPendientes(tx, ar.unit_id as string);
+  return { status: 409, error: SOLICITUD_SIN_OBJETO };
+}
+
 app.post('/api/approval-requests/:id/aprobar', requireAuth, requireRole('Admin', 'Supervisor'), bloquearSiTerminado(desdeTabla('approval_requests')), async (req, res) => {
   await ensureApprovalsTable();
   const userId = (req as AuthenticatedRequest).userId;
+  const userRole = (req as AuthenticatedRequest).userRole;
+  const userName = (await getUserById(userId))?.name || '';
   const now = new Date().toISOString();
-  const ar = await db.prepare('SELECT * FROM approval_requests WHERE id = ?').get(req.params.id) as Record<string, unknown> | undefined;
-  if (!ar) { res.status(404).json({ error: 'Solicitud no encontrada' }); return; }
-  if (ar.estado !== 'pendiente') { res.status(409).json({ error: 'La solicitud ya fue resuelta' }); return; }
 
-  // Aplicar el cambio según tipo
-  if (ar.tipo === 'cronograma_pago' && ar.unit_id) {
-    const datos = (typeof ar.datos === 'string' ? JSON.parse(ar.datos as string) : ar.datos) as { accion: string; pago?: { id: string; [k: string]: unknown } } | null;
-    const unitRow = await db.prepare('SELECT plan_pagos FROM units WHERE id = ?').get(ar.unit_id as string) as { plan_pagos: string } | undefined;
-    if (unitRow && datos?.accion) {
-      type Pago = { id: string; [k: string]: unknown };
-      const plan = (() => { try { return JSON.parse(unitRow.plan_pagos || '[]') as Pago[]; } catch { return [] as Pago[]; } })();
-      let nextPlan = plan;
-      if (datos.accion === 'agregar' && datos.pago) nextPlan = [...plan, datos.pago as Pago];
-      else if (datos.accion === 'eliminar' && datos.pago) nextPlan = plan.filter(p => p.id !== datos.pago!.id);
-      // 'modificar' matchea por uid (identidad estable de la fila), no por id (label
-      // editable por el usuario, que puede ser justamente uno de los campos modificados).
-      else if (datos.accion === 'modificar' && datos.pago) nextPlan = plan.map(p => (p as { uid?: string }).uid === (datos.pago as { uid?: string }).uid ? { ...p, ...datos.pago } : p);
-      const s = saldosDePlan(nextPlan);
-      await db.prepare('UPDATE units SET plan_pagos = ?, total_pagado = ?, saldo_por_pagar = ?, updated_at = ? WHERE id = ?')
-        .run(JSON.stringify(nextPlan), s.totalPagado, s.saldoPorPagar, now, ar.unit_id as string);
+  const r: ResolucionSolicitud = await withTx(async (tx) => {
+    const ar = await tx.prepare('SELECT * FROM approval_requests WHERE id = ? FOR UPDATE').get(req.params.id) as Record<string, unknown> | undefined;
+    if (!ar) return { status: 404, error: 'Solicitud no encontrada' };
+    if (!(await puedeOperarProyecto(userId, userRole, ar.project_id as string | null))) return { status: 403, error: SIN_PERMISO_PROYECTO };
+    if (ar.estado !== 'pendiente') return { status: 409, error: 'La solicitud ya fue resuelta' };
+    const datos = datosDeSolicitud(ar);
+    const unitId = ar.unit_id as string | null;
+    let extra: { reemplazadaPor?: string; reservaAnteriorDe?: string; unidad?: string } | undefined;
+
+    if (ar.tipo === 'reserva' && unitId) {
+      const u = await tx.prepare('SELECT estado, cliente_id FROM units WHERE id = ? FOR UPDATE').get(unitId) as { estado: string; cliente_id: string | null } | undefined;
+      if (!reservaSigueVigente(u, datos)) return await cerrarSinObjeto(tx, ar);
+      // Aprobada la reserva, deja de estar "pendiente": ya no hay reasignación que pedir.
+      await cancelarReasignacionesPendientes(tx, unitId);
+    } else if (ar.tipo === 'reasignacion' && unitId) {
+      const u = await tx.prepare('SELECT id, estado, cliente_id, project_id, numero, type, historial_ocupacion FROM units WHERE id = ? FOR UPDATE').get(unitId) as
+        { id: string; estado: string; cliente_id: string | null; project_id: string; numero: string; type: string; historial_ocupacion: string } | undefined;
+      const reserva = await solicitudReservaPendiente(tx, unitId);
+      const clienteAnterior = datos?.clienteIdAnterior as string | undefined;
+      const clienteNuevo = datos?.clienteIdNuevo as string | undefined;
+      if (!u || !reserva || !clienteNuevo || u.estado !== 'Reservado' || u.cliente_id !== clienteAnterior) return await cerrarSinObjeto(tx, ar);
+      await asignarClienteEnTx(tx, u, {
+        clienteId: clienteNuevo, vendedorId: ar.solicitado_por as string, vendedorNombre: (ar.solicitado_nombre as string) || '',
+        asignadoPor: (ar.solicitado_nombre as string) || (ar.solicitado_por as string), fechaAsignacion: now, fechaReserva: now, now,
+      });
+      // La reserva anterior queda reemplazada por la reasignación aprobada.
+      await tx.prepare(`UPDATE approval_requests SET estado='cancelado', resuelto_por=?, resuelto_at=? WHERE id=?`).run(userId, now, reserva.id);
+      extra = { reservaAnteriorDe: reserva.solicitado_por, unidad: `${u.type} ${u.numero}` };
+    } else if (ar.tipo === 'cronograma_pago' && unitId) {
+      const d = datos as { accion?: string; clienteId?: string | null; pago?: { id: string; uid?: string; [k: string]: unknown } } | null;
+      const unitRow = await tx.prepare('SELECT plan_pagos, estado, cliente_id FROM units WHERE id = ? FOR UPDATE').get(unitId) as { plan_pagos: string; estado: string; cliente_id: string | null } | undefined;
+      // El cronograma pertenece a la ocupación para la que se pidió el cambio: si la unidad
+      // se liberó o cambió de cliente, aplicarlo escribiría cuotas en una venta que no es.
+      // (Solicitudes previas a este control no traen clienteId: basta con que no esté libre.)
+      const ocupacionVigente = !!unitRow && unitRow.estado !== 'Disponible'
+        && (!d || !('clienteId' in d) || d.clienteId == null || unitRow.cliente_id === d.clienteId);
+      if (!ocupacionVigente) return await cerrarSinObjeto(tx, ar);
+      if (unitRow && d?.accion) {
+        type Pago = { id: string; uid?: string; [k: string]: unknown };
+        const plan = (() => { try { return JSON.parse(unitRow.plan_pagos || '[]') as Pago[]; } catch { return [] as Pago[]; } })();
+        // Las filas se identifican por uid (identidad estable), no por id: el id es el label
+        // editable ("Cuota 3") y puede repetirse. Solo las filas viejas sin uid caen al id,
+        // y en ese caso se toca UNA sola fila.
+        const pago = d.pago as Pago | undefined;
+        const esLaFila = (p: Pago) => pago?.uid ? p.uid === pago.uid : (!p.uid && p.id === pago?.id);
+        let nextPlan = plan;
+        if (d.accion === 'agregar' && pago) nextPlan = [...plan, pago];
+        else if (d.accion === 'eliminar' && pago) {
+          const idx = plan.findIndex(esLaFila);
+          nextPlan = idx >= 0 ? plan.filter((_, i) => i !== idx) : plan;
+        }
+        else if (d.accion === 'modificar' && pago) nextPlan = plan.map(p => (pago.uid && p.uid === pago.uid) ? { ...p, ...pago } : p);
+        const s = saldosDePlan(nextPlan);
+        await tx.prepare('UPDATE units SET plan_pagos = ?, total_pagado = ?, saldo_por_pagar = ?, updated_at = ? WHERE id = ?')
+          .run(JSON.stringify(nextPlan), s.totalPagado, s.saldoPorPagar, now, unitId);
+      }
     }
-  }
 
-  await db.prepare(`UPDATE approval_requests SET estado = 'aprobado', resuelto_por = ?, resuelto_at = ? WHERE id = ?`)
-    .run(userId, now, req.params.id);
+    await tx.prepare(`UPDATE approval_requests SET estado = 'aprobado', resuelto_por = ?, resuelto_at = ? WHERE id = ?`).run(userId, now, req.params.id);
+    return { status: 200, ar, estado: 'aprobado', extra };
+  });
+
+  if (r.status !== 200) { res.status(r.status).json({ error: r.error }); return; }
+  const ar = r.ar;
   createNotification({
     paraUserId: ar.solicitado_por as string, titulo: 'Solicitud aprobada',
     mensaje: `${(ar.descripcion as string) || ar.tipo} fue aprobada`, tipo: 'success', linkView: 'inventory', relatedId: (ar.unit_id as string) || undefined,
   });
+  if (ar.tipo === 'reasignacion') {
+    createAuditLog(userId, userName, userRole, 'Reasignación aprobada', 'Unit', ar.unit_id as string, `${(ar.descripcion as string) || 'Reasignación'} — aprobada por ${userName}`);
+    if (r.extra?.reservaAnteriorDe && r.extra.reservaAnteriorDe !== ar.solicitado_por) {
+      createNotification({
+        paraUserId: r.extra.reservaAnteriorDe, titulo: 'Reserva reasignada',
+        mensaje: `Tu reserva pendiente de ${r.extra.unidad ?? 'la unidad'} fue reasignada a otro cliente`, tipo: 'warning', linkView: 'inventory', relatedId: ar.unit_id as string,
+      });
+    }
+  }
   res.json({ ok: true, estado: 'aprobado' });
 });
 
-// Rechazar: marca rechazada, NO aplica cambio
 app.post('/api/approval-requests/:id/rechazar', requireAuth, requireRole('Admin', 'Supervisor'), bloquearSiTerminado(desdeTabla('approval_requests')), async (req, res) => {
   await ensureApprovalsTable();
   const userId = (req as AuthenticatedRequest).userId;
+  const userRole = (req as AuthenticatedRequest).userRole;
   const now = new Date().toISOString();
-  const ar = await db.prepare('SELECT * FROM approval_requests WHERE id = ?').get(req.params.id) as Record<string, unknown> | undefined;
-  if (!ar) { res.status(404).json({ error: 'Solicitud no encontrada' }); return; }
-  if (ar.estado !== 'pendiente') { res.status(409).json({ error: 'La solicitud ya fue resuelta' }); return; }
-  await db.prepare(`UPDATE approval_requests SET estado = 'rechazado', resuelto_por = ?, resuelto_at = ? WHERE id = ?`)
-    .run(userId, now, req.params.id);
-  // Bloque D: rechazar una solicitud de reserva libera la unidad de inmediato (no espera el timeout).
-  if (ar.tipo === 'reserva' && ar.unit_id) {
-    await liberarUnidad(ar.unit_id as string, 'Reserva rechazada');
-  }
+
+  const r: ResolucionSolicitud = await withTx(async (tx) => {
+    const ar = await tx.prepare('SELECT * FROM approval_requests WHERE id = ? FOR UPDATE').get(req.params.id) as Record<string, unknown> | undefined;
+    if (!ar) return { status: 404, error: 'Solicitud no encontrada' };
+    if (!(await puedeOperarProyecto(userId, userRole, ar.project_id as string | null))) return { status: 403, error: SIN_PERMISO_PROYECTO };
+    if (ar.estado !== 'pendiente') return { status: 409, error: 'La solicitud ya fue resuelta' };
+    const unitId = ar.unit_id as string | null;
+
+    if (ar.tipo === 'reserva' && unitId) {
+      // Bloque D: rechazar una reserva libera la unidad de inmediato (no espera el timeout),
+      // pero SOLO si sigue reservada para el cliente de la solicitud.
+      const u = await tx.prepare('SELECT estado, cliente_id FROM units WHERE id = ? FOR UPDATE').get(unitId) as { estado: string; cliente_id: string | null } | undefined;
+      if (!reservaSigueVigente(u, datosDeSolicitud(ar))) return await cerrarSinObjeto(tx, ar);
+      await tx.prepare(`UPDATE approval_requests SET estado = 'rechazado', resuelto_por = ?, resuelto_at = ? WHERE id = ?`).run(userId, now, req.params.id);
+      await cancelarReasignacionesPendientes(tx, unitId);
+      await liberarUnidad(unitId, 'Reserva rechazada', tx);
+    } else {
+      // reasignacion / cronograma_pago: rechazar no aplica nada.
+      await tx.prepare(`UPDATE approval_requests SET estado = 'rechazado', resuelto_por = ?, resuelto_at = ? WHERE id = ?`).run(userId, now, req.params.id);
+    }
+    return { status: 200, ar, estado: 'rechazado' };
+  });
+
+  if (r.status !== 200) { res.status(r.status).json({ error: r.error }); return; }
   createNotification({
-    paraUserId: ar.solicitado_por as string, titulo: 'Solicitud rechazada',
-    mensaje: `${(ar.descripcion as string) || ar.tipo} fue rechazada`, tipo: 'error', linkView: 'inventory', relatedId: (ar.unit_id as string) || undefined,
+    paraUserId: r.ar.solicitado_por as string, titulo: 'Solicitud rechazada',
+    mensaje: `${(r.ar.descripcion as string) || r.ar.tipo} fue rechazada`, tipo: 'error', linkView: 'inventory', relatedId: (r.ar.unit_id as string) || undefined,
   });
   res.json({ ok: true, estado: 'rechazado' });
 });
@@ -2730,12 +3072,34 @@ app.get('/api/units', requireAuth, async (req, res) => {
     rows = await db.prepare(sql).all(...params) as Array<Record<string, unknown>>;
   }
   const visibles = await filtrarPorAccesoProyecto(req, rows, proyectoDeFila, 'GET /api/units');
+  // Solicitudes pendientes que condicionan qué se puede hacer con la unidad (la UI bloquea
+  // el avance y la reasignación directa mientras la reserva espera aprobación).
+  await ensureApprovalsTable();
+  const pendientes = await db.prepare(`SELECT unit_id, tipo FROM approval_requests WHERE estado = 'pendiente' AND tipo IN ('reserva', 'reasignacion') AND unit_id IS NOT NULL`)
+    .all() as Array<{ unit_id: string; tipo: string }>;
+  const reservaPend = new Set(pendientes.filter(p => p.tipo === 'reserva').map(p => p.unit_id));
+  const reasignPend = new Set(pendientes.filter(p => p.tipo === 'reasignacion').map(p => p.unit_id));
+  // Descuento pedido (y aún no aplicado) de las unidades con solicitud pendiente, en la
+  // misma escala que descuento_cliente (% sobre la lista original).
+  const idsSolicitud = visibles.filter(r => Number(r.descuento_pendiente) === 1 && r.descuento_solicitud_id).map(r => r.descuento_solicitud_id as string);
+  const precioSolicitado = new Map<string, number>();
+  if (idsSolicitud.length > 0) {
+    const drs = await db.prepare(`SELECT id, precio_solicitado FROM discount_requests WHERE id IN (${idsSolicitud.map(() => '?').join(',')})`)
+      .all(...idsSolicitud) as Array<{ id: string; precio_solicitado: unknown }>;
+    for (const d of drs) precioSolicitado.set(d.id, Number(d.precio_solicitado));
+  }
+  const descuentoSolicitadoDe = (r: Record<string, unknown>): number | undefined => {
+    const ps = Number(r.descuento_pendiente) === 1 ? precioSolicitado.get(r.descuento_solicitud_id as string) : undefined;
+    return ps == null ? undefined : Math.round(descuentoDesdePrecio(precioBaseDeFila(r), ps) * 100) / 100;
+  };
   res.json(visibles.map(r => ({
     id: r.id,
     projectId: r.project_id,
     numero: r.numero,
     type: r.type,
     estado: r.estado,
+    reservaPendienteAprobacion: reservaPend.has(r.id as string),
+    reasignacionPendiente: reasignPend.has(r.id as string),
     superficie: r.superficie,
     terraza: r.terraza,
     orientacion: r.orientacion,
@@ -2811,6 +3175,7 @@ app.get('/api/units', requireAuth, async (req, res) => {
     descuentoCliente: r.descuento_cliente != null ? Number(r.descuento_cliente) : undefined,
     descuentoPendiente: r.descuento_pendiente === 1,
     descuentoSolicitudId: r.descuento_solicitud_id,
+    descuentoSolicitadoPct: descuentoSolicitadoDe(r),
     aplicaBonoPie: r.aplica_bono_pie === 1,
     reservaVendedorId: r.reserva_vendedor_id,
     reservaExpira: r.reserva_expira,
@@ -3128,7 +3493,9 @@ export const UNIT_PATCH_FIELD_MAP: Record<string, string> = {
     fechaIngresoCBR: 'fecha_ingreso_cbr', fechaInscripcionCBR: 'fecha_inscripcion_cbr',
     observaciones: 'observaciones', descuentoPct: 'descuento_pct',
     descuentoCliente: 'descuento_cliente',
-    descuentoSolicitudId: 'descuento_solicitud_id', clienteId: 'cliente_id',
+    // descuentoSolicitudId / descuentoPendiente NO están: los fija la solicitud de descuento
+    // y los limpia su resolución (backend). El PATCH los lee solo para detectar una foto vieja.
+    clienteId: 'cliente_id',
     asignadoPor: 'asignado_por', fechaAsignacion: 'fecha_asignacion',
     ejecutivoId: 'ejecutivo_id',
     // Gastos editables en el bloque Hitos de UnitDetail. Las columnas y el mapeo del GET
@@ -3208,6 +3575,35 @@ app.patch('/api/units/:id', requireAuth, requireRole('Admin', 'JefeSala', 'Super
     if (!['Admin', 'Supervisor'].includes(userRole)) {
       res.status(403).json({ error: 'Solo Admin o Supervisor pueden resciliar una unidad Promesada' });
       return;
+    }
+  }
+
+  // Reserva PENDIENTE de aprobación: solo Admin puede avanzarla a Promesado/Escriturado
+  // (y al hacerlo la aprueba), y el cliente no se cambia por esta vía: la reasignación la
+  // pide JefeSala por /assign y la aprueba Supervisor/Admin.
+  // Ventas/JefeSala no saltan de Disponible a Promesado/Escriturado: tienen que reservar
+  // primero, que es lo que genera la solicitud de aprobación. Admin/Supervisor sí pueden.
+  if (['Disponible', 'Libre Asignación'].includes(existing.estado as string)
+    && 'estado' in body && (body.estado === 'Promesado' || body.estado === 'Escriturado')
+    && (userRole === 'Ventas' || userRole === 'JefeSala')) {
+    res.status(409).json({ error: 'Una unidad disponible primero debe reservarse (y aprobarse la reserva) antes de pasar a Promesado o Escriturado.', code: 'RESERVA_REQUERIDA' });
+    return;
+  }
+
+  let reservaAprobadaPorAvance: { id: string; solicitado_por: string } | undefined;
+  if ((existing.estado as string) === 'Reservado') {
+    const reservaPend = await solicitudReservaPendiente(db, req.params.id);
+    if (reservaPend) {
+      const avanza = 'estado' in body && (body.estado === 'Promesado' || body.estado === 'Escriturado');
+      if (avanza && userRole !== 'Admin') {
+        res.status(409).json({ error: 'La reserva de esta unidad está pendiente de aprobación: solo un Administrador puede avanzarla a Promesado o Escriturado.', code: 'RESERVA_PENDIENTE' });
+        return;
+      }
+      if ('clienteId' in body && body.clienteId != null && body.clienteId !== existing.cliente_id) {
+        res.status(409).json({ error: 'La reserva de esta unidad está pendiente de aprobación: el cambio de cliente debe solicitarlo Jefe de Sala ("Reasignar Cliente").', code: 'RESERVA_PENDIENTE' });
+        return;
+      }
+      if (avanza) reservaAprobadaPorAvance = reservaPend;
     }
   }
 
@@ -3296,13 +3692,81 @@ app.patch('/api/units/:id', requireAuth, requireRole('Admin', 'JefeSala', 'Super
   // cliente (asignar nuevo o quitar). También se cero el descuento_pct/pendiente.
   const prevClienteId = existing.cliente_id as string | null;
   const clienteIdChanged = 'clienteId' in body && body.clienteId !== prevClienteId;
+
+  // ── Descuento de cliente: lo decide el backend ─────────────────────────────
+  // Reglas (por unidad: depto, bodega y estacionamiento se evalúan cada uno):
+  //  - Bajar el descuento: siempre directo.
+  //  - Subirlo: Admin directo y sin tope; Supervisor directo hasta el máximo del proyecto;
+  //    JefeSala directo hasta su máximo y, por sobre eso, solicitud al Supervisor (ya visada
+  //    por él mismo); Ventas siempre por solicitud. Nadie salvo Admin pasa del máximo.
+  //    Si ya hay una aprobación que lo cubre (p. ej. la de la cotización), va directo.
+  //  - Con una solicitud pendiente, solo Admin cambia el descuento (y la solicitud se cancela).
+  // Cuando el descuento queda como solicitud, la unidad conserva el vigente y el precio de
+  // venta lo recalcula el backend: el que mandó la pantalla ya traía el descuento pedido.
+  // descuento_pendiente / descuento_solicitud_id son del backend: nunca se toman del body.
+  const solicitudVista = 'descuentoSolicitudId' in body ? ((body.descuentoSolicitudId as string | null | undefined) ?? null) : undefined;
+  const pendienteVisto = 'descuentoPendiente' in body ? !!body.descuentoPendiente : undefined;
+  delete body.descuentoPendiente;
+  delete body.descuentoSolicitudId;
+  const pendienteActual = Number(existing.descuento_pendiente) === 1;
+  const solicitudActual = (existing.descuento_solicitud_id as string | null) ?? null;
+  const reinicioDescuento = estadoFinal === 'Disponible' || clienteIdChanged;
+  let recalcularPrecio = false;
+  let cancelarDescuentoPendiente = reinicioDescuento && pendienteActual;
+  let descuentoSolicitado: { id: string; dcto: number; sobreLista: number; estado: 'Pendiente' | 'AprobadoJefe' } | null = null;
+  const descartarDescuentoDelBody = () => {
+    delete body.descuentoCliente; delete body.descuentoPct; delete body.precioVenta;
+    recalcularPrecio = true;
+  };
+  if ('descuentoCliente' in body) {
+    // La pantalla editó la unidad con una foto del descuento anterior a la última solicitud
+    // (se creó o se resolvió mientras tanto): su descuento y su precio ya no valen.
+    const desactualizado = (solicitudVista !== undefined && solicitudVista !== solicitudActual)
+      || (pendienteVisto !== undefined && pendienteVisto !== pendienteActual);
+    if (desactualizado && !reinicioDescuento) {
+      descartarDescuentoDelBody();
+    } else {
+      const actual = reinicioDescuento ? descuentoPMDeFila(existing) : descuentoVigenteDeFila(existing);
+      const raw = body.descuentoCliente;
+      const nuevo = raw != null && Number(raw) > 0 ? Number(raw) : descuentoPMDeFila(existing);
+      const cambia = Math.abs(nuevo - actual) > 0.0001;
+      if (cambia && pendienteActual && !reinicioDescuento) {
+        if (userRole !== 'Admin') {
+          res.status(409).json({ error: 'Esta unidad tiene un descuento pendiente de aprobación: no se puede cambiar hasta que se resuelva.', code: 'DESCUENTO_PENDIENTE' });
+          return;
+        }
+        cancelarDescuentoPendiente = true; // Admin decide otro descuento: la solicitud queda sin efecto
+      }
+      if (cambia && nuevo > actual && userRole !== 'Admin') {
+        const cfgDesc = await getProjectDiscountConfig(existing.project_id as string);
+        const sobreLista = descuentoSobreListaVigente(existing, nuevo);
+        if (sobreLista > cfgDesc.supervisorMaxPct + 1e-9) {
+          res.status(403).json({ error: `El descuento de ${existing.type as string} ${existing.numero as string} (${sobreLista}% sobre la lista) supera el máximo del proyecto (${cfgDesc.supervisorMaxPct}%).`, code: 'DESCUENTO_SOBRE_MAXIMO' });
+          return;
+        }
+        const limiteDirecto = userRole === 'Supervisor' ? cfgDesc.supervisorMaxPct : userRole === 'JefeSala' ? cfgDesc.jefeMaxPct : 0;
+        if (sobreLista > limiteDirecto + 1e-9 && !(await descuentoYaAprobado(db, existing, sobreLista))) {
+          descuentoSolicitado = { id: crypto.randomUUID(), dcto: nuevo, sobreLista, estado: userRole === 'JefeSala' ? 'AprobadoJefe' : 'Pendiente' };
+          descartarDescuentoDelBody();
+          updates.push('descuento_pendiente = 1', 'descuento_solicitud_id = ?');
+          params.push(descuentoSolicitado.id);
+        }
+      }
+    }
+  }
+  if (cancelarDescuentoPendiente && !descuentoSolicitado && !reinicioDescuento) updates.push('descuento_pendiente = 0');
+  // Bodega/estacionamiento: su descuento y su bono forman parte del total del depto que la
+  // vincula, que la pantalla ya guardó ANTES (con estos valores aún sin confirmar).
+  if ((existing.type as string) !== 'Departamento' && ('descuentoCliente' in body || 'aplicaBonoPie' in body)) recalcularPrecio = true;
+
   if (estadoFinal === 'Disponible' || clienteIdChanged) {
     if (!('descuentoCliente' in body)) {
       updates.push('descuento_cliente = ?');
       params.push(null);
     }
     if (!('descuentoPct' in body)) { updates.push('descuento_pct = 0'); }
-    if (!('descuentoPendiente' in body)) { updates.push('descuento_pendiente = 0'); }
+    // Salvo que en este mismo guardado se haya pedido un descuento nuevo (que la marca pendiente).
+    if (!descuentoSolicitado) { updates.push('descuento_pendiente = 0'); }
   }
 
   // ISSUE 2: Auto-set/clear fecha hitos on estado transition
@@ -3340,7 +3804,6 @@ app.patch('/api/units/:id', requireAuth, requireRole('Admin', 'JefeSala', 'Super
     // (componente apagada) y no debe degradarse a null ("nunca se declaró").
     if (jsKey in body) { updates.push(`${sqlCol} = ?`); params.push((body[jsKey] as string | number | boolean | null | undefined) ?? null); }
   }
-  if ('descuentoPendiente' in body) { updates.push('descuento_pendiente = ?'); params.push(body.descuentoPendiente ? 1 : 0); }
   if ('aplicaBonoPie' in body) { updates.push('aplica_bono_pie = ?'); params.push(body.aplicaBonoPie ? 1 : 0); }
   if ('bodegas' in body) { updates.push('bodegas = ?'); params.push(JSON.stringify(body.bodegas)); }
   if ('estacionamientos' in body) { updates.push('estacionamientos = ?'); params.push(JSON.stringify(body.estacionamientos)); }
@@ -3370,7 +3833,24 @@ app.patch('/api/units/:id', requireAuth, requireRole('Admin', 'JefeSala', 'Super
   }
 
   await withTx(async (tx) => {
+    // Antes del UPDATE: la cancelación ubica la solicitud por la unidad aún marcada pendiente.
+    if (cancelarDescuentoPendiente) await cancelarDescuentoPendienteDeUnidad(tx, req.params.id);
+    if (descuentoSolicitado) {
+      const precioLista = numONull(existing.precio_lista) ?? 0;
+      const precioSolicitado = precioConDescuentoDeFila(existing, descuentoSolicitado.dcto);
+      const visadoPorJefe = descuentoSolicitado.estado === 'AprobadoJefe';
+      await tx.prepare(`
+        INSERT INTO discount_requests
+          (id, project_id, unit_id, unit_numero, vendedor_id, vendedor_nombre, cotizacion_id,
+           precio_original, precio_solicitado, descuento_pct, descuento_monto, estado,
+           aprobado_jefe_id, aprobado_jefe_at, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(descuentoSolicitado.id, existing.project_id as string, req.params.id, existing.numero as string, userId, userName,
+        precioLista, precioSolicitado, descuentoSolicitado.sobreLista, r2(precioLista - precioSolicitado), descuentoSolicitado.estado,
+        visadoPorJefe ? userId : null, visadoPorJefe ? now : null, now, now);
+    }
     await tx.prepare(`UPDATE units SET ${updates.join(', ')} WHERE id = ?`).run(...params);
+    if (recalcularPrecio) await recalcularPrecioVentaAfectado(tx, req.params.id);
     await liberarUnidades(tx, liberarIds, now);
     // Los totales salen del plan guardado, no de lo que mande el cliente (planPagos.ts).
     if ('planPagos' in body) {
@@ -3378,12 +3858,25 @@ app.patch('/api/units/:id', requireAuth, requireRole('Admin', 'JefeSala', 'Super
       await tx.prepare('UPDATE units SET total_pagado = ?, saldo_por_pagar = ? WHERE id = ?').run(s.totalPagado, s.saldoPorPagar, req.params.id);
     }
     if (needsReservaApproval && reservaApprovalId) {
-      await insertarSolicitudReserva(tx, { id: reservaApprovalId, userId, userName, unitId: req.params.id, projectId: existing.project_id as string | null, tipo: existing.type as string, numero: existing.numero as string });
+      const clienteDeLaReserva = ((body.clienteId ?? existing.cliente_id) as string | null) ?? null;
+      await insertarSolicitudReserva(tx, { id: reservaApprovalId, userId, userName, unitId: req.params.id, projectId: existing.project_id as string | null, tipo: existing.type as string, numero: existing.numero as string, clienteId: clienteDeLaReserva });
+    }
+    // Admin avanzó una reserva pendiente: eso la aprueba (atómico con el avance).
+    if (reservaAprobadaPorAvance) {
+      await tx.prepare(`UPDATE approval_requests SET estado='aprobado', resuelto_por=?, resuelto_at=? WHERE id=? AND estado='pendiente'`).run(userId, now, reservaAprobadaPorAvance.id);
+      await cancelarReasignacionesPendientes(tx, req.params.id);
     }
   });
 
   if (needsReservaApproval && reservaApprovalId) {
     notificarReservaPendiente({ approvalId: reservaApprovalId, userName, tipo: existing.type as string, numero: existing.numero as string, clienteNombre: clienteNombreUnit });
+  }
+  if (reservaAprobadaPorAvance) {
+    createNotification({
+      paraUserId: reservaAprobadaPorAvance.solicitado_por, titulo: 'Solicitud aprobada',
+      mensaje: `La reserva de ${existing.type as string} ${existing.numero as string} fue aprobada al avanzarla a ${body.estado as string} (por ${userName})`,
+      tipo: 'success', linkView: 'inventory', relatedId: req.params.id,
+    });
   }
 
   // Notify JefeSala when estado changes (Paso 11)
@@ -3431,6 +3924,35 @@ app.patch('/api/units/:id', requireAuth, requireRole('Admin', 'JefeSala', 'Super
     }
   }
 
+  if (descuentoSolicitado) {
+    const unidadTxt = `${existing.type as string} ${existing.numero as string}`;
+    createNotification(descuentoSolicitado.estado === 'AprobadoJefe'
+      ? { paraRol: 'Supervisor', titulo: 'Solicitud visada por Jefe — requiere aprobación', mensaje: `${userName} solicita ${descuentoSolicitado.sobreLista.toFixed(1)}% de descuento en ${unidadTxt}. Pendiente tu aprobación.`, tipo: 'warning', linkView: 'approvals', relatedId: descuentoSolicitado.id }
+      : { paraRol: 'JefeSala', titulo: 'Nueva solicitud de descuento', mensaje: `${userName} solicita ${descuentoSolicitado.sobreLista.toFixed(1)}% descuento en unidad ${existing.numero as string}`, tipo: 'warning', linkView: 'approvals', relatedId: descuentoSolicitado.id });
+    createAuditLog(userId, userName, userRole, 'Solicitud descuento', 'Discount', descuentoSolicitado.id, `${unidadTxt}: ${descuentoSolicitado.sobreLista}% sobre la lista solicitado por ${userName}`);
+  }
+
+  // Si el backend decidió el descuento (quedó como solicitud, o la pantalla traía una foto
+  // vieja), devuelve los valores que quedaron guardados para que la pantalla se alinee.
+  if (descuentoSolicitado || recalcularPrecio || cancelarDescuentoPendiente) {
+    const f = await db.prepare('SELECT descuento_cliente, descuento_pct, descuento_pendiente, descuento_solicitud_id, precio_venta FROM units WHERE id = ?')
+      .get(req.params.id) as { descuento_cliente: unknown; descuento_pct: unknown; descuento_pendiente: unknown; descuento_solicitud_id: string | null; precio_venta: unknown };
+    res.json({
+      ok: true,
+      descuentoSolicitado: descuentoSolicitado
+        ? { id: descuentoSolicitado.id, descuentoPct: descuentoSolicitado.dcto, sobreLista: descuentoSolicitado.sobreLista, estado: descuentoSolicitado.estado }
+        : undefined,
+      unidad: {
+        descuentoCliente: numONull(f.descuento_cliente) ?? undefined,
+        descuentoPct: numONull(f.descuento_pct) ?? 0,
+        descuentoPendiente: Number(f.descuento_pendiente) === 1,
+        descuentoSolicitudId: f.descuento_solicitud_id,
+        descuentoSolicitadoPct: descuentoSolicitado ? descuentoSolicitado.dcto : undefined,
+        precioVenta: numONull(f.precio_venta) ?? 0,
+      },
+    });
+    return;
+  }
   res.json({ ok: true });
 });
 
@@ -3445,10 +3967,14 @@ app.patch('/api/units/:id/assign', requireAuth, requireRole('Admin', 'JefeSala',
   // Antes de la transacción y fuera del try: el catch de abajo convertiría el 403 en 500.
   await auditProjectAccess(req, await desdeTabla('units')(req), 'PATCH /api/units/:id/assign');
 
+  type ResultadoAsignacion =
+    | { tipo: 'asignada'; numero: string; type: string; clienteNombre: string; clienteRut: string; reservaApprovalId: string | null }
+    | { tipo: 'reasignacion_solicitada'; numero: string; type: string; clienteNombre: string; approvalId: string };
+
   try {
-    const { numero, type, clienteNombre, clienteRut, reservaApprovalId } = await withTx(async (tx) => {
+    const r: ResultadoAsignacion = await withTx(async (tx) => {
       const unit = await tx.prepare(
-        'SELECT id, estado, cliente_id, project_id, numero, type, historial_ocupacion FROM units WHERE id = ?'
+        'SELECT id, estado, cliente_id, project_id, numero, type, historial_ocupacion FROM units WHERE id = ? FOR UPDATE'
       ).get(id) as { id: string; estado: string; cliente_id: string | null; project_id: string; numero: string; type: string; historial_ocupacion: string } | undefined;
 
       if (!unit) throw new Error('UNIT_NOT_FOUND');
@@ -3461,67 +3987,59 @@ app.patch('/api/units/:id/assign', requireAuth, requireRole('Admin', 'JefeSala',
         throw new Error(`UNIT_NOT_AVAILABLE:${unit.estado}`);
       }
 
-      // Get client info for historial
-      const cliente = await tx.prepare('SELECT id, nombre, rut FROM clients WHERE id = ?').get(body.clienteId) as { id: string; nombre: string; rut?: string } | undefined;
-      const clienteNombre = cliente?.nombre || '';
-      const clienteRut = cliente?.rut || '';
-
-      // Calculate reservation expiry
-      const config = await getProjectDiscountConfig(unit.project_id);
-      const expira = new Date(new Date(now).getTime() + config.duracionReservaDias * 24 * 60 * 60 * 1000).toISOString();
-
-      // Build historial
-      type HistEntry = { fechaFin?: string; [k: string]: unknown };
-      const hist = (() => { try { return JSON.parse(unit.historial_ocupacion || '[]') as HistEntry[]; } catch { return [] as HistEntry[]; } })();
-      if (unit.cliente_id && unit.cliente_id !== body.clienteId) {
-        const lastIdx = hist.length - 1;
-        if (lastIdx >= 0 && !hist[lastIdx].fechaFin) {
-          hist[lastIdx] = { ...hist[lastIdx], fechaFin: now, motivo: 'Reasignación' };
+      // Reasignación de una reserva PENDIENTE de aprobación: solo la puede pedir JefeSala,
+      // y queda como solicitud hasta que Supervisor/Admin la apruebe. La unidad no cambia.
+      if (unit.estado === 'Reservado' && !isSameClient) {
+        const reservaPend = await solicitudReservaPendiente(tx, id);
+        if (reservaPend) {
+          if (userRole !== 'JefeSala') throw new Error('RESERVA_PENDIENTE');
+          const yaPedida = await tx.prepare(`SELECT 1 FROM approval_requests WHERE unit_id = ? AND tipo = 'reasignacion' AND estado = 'pendiente' LIMIT 1`).get(id);
+          if (yaPedida) throw new Error('REASIGNACION_PENDIENTE');
+          const nombres = await tx.prepare('SELECT id, nombre FROM clients WHERE id IN (?, ?)').all(unit.cliente_id, body.clienteId) as Array<{ id: string; nombre: string }>;
+          const nombreDe = (cid: string | null) => nombres.find(n => n.id === cid)?.nombre || '';
+          const approvalId = crypto.randomUUID();
+          await tx.prepare(`INSERT INTO approval_requests (id, tipo, estado, solicitado_por, solicitado_nombre, unit_id, project_id, descripcion, datos)
+            VALUES (?, 'reasignacion', 'pendiente', ?, ?, ?, ?, ?, ?)`).run(
+            approvalId, userId, userName, id, unit.project_id,
+            `Reasignación de ${unit.type} ${unit.numero}: ${nombreDe(unit.cliente_id) || 'cliente actual'} → ${nombreDe(body.clienteId) || 'cliente nuevo'}`,
+            JSON.stringify({ clienteIdAnterior: unit.cliente_id, clienteIdNuevo: body.clienteId, reservaApprovalId: reservaPend.id }),
+          );
+          return { tipo: 'reasignacion_solicitada', numero: unit.numero, type: unit.type, clienteNombre: nombreDe(body.clienteId), approvalId };
         }
       }
-      const yaExisteEntradaActiva = hist.length > 0 && !hist[hist.length - 1].fechaFin && (hist[hist.length - 1] as any).clienteId === body.clienteId;
-      if (!yaExisteEntradaActiva) {
-        hist.push({ tipo: 'Reserva', clienteId: body.clienteId, clienteNombre, clienteRut, vendedorId: userId, vendedorNombre: userName, fechaInicio: now });
-      }
 
-      await tx.prepare(`
-        UPDATE units SET
-          cliente_id = ?,
-          asignado_por = ?,
-          fecha_asignacion = ?,
-          fecha_reserva = COALESCE(fecha_reserva, ?),
-          estado = 'Reservado',
-          reserva_vendedor_id = ?,
-          reserva_expira = ?,
-          historial_ocupacion = ?,
-          fecha_promesa = NULL,
-          fecha_escritura = NULL,
-          fecha_solicitud_credito = NULL,
-          fecha_aprobacion_credito = NULL,
-          fecha_termino_pago = NULL,
-          fecha_alzamiento = NULL,
-          fecha_entrega = NULL,
-          fecha_pago = NULL,
-          descuento_cliente = NULL,
-          descuento_pct = 0,
-          descuento_pendiente = 0,
-          updated_at = CURRENT_TIMESTAMP
-        WHERE id = ?
-      `).run(body.clienteId, body.asignadoPor ?? userId, body.fechaAsignacion ?? now, body.fechaReserva ?? now, userId, expira, JSON.stringify(hist), id);
+      const { clienteNombre, clienteRut } = await asignarClienteEnTx(tx, unit, {
+        clienteId: body.clienteId, vendedorId: userId, vendedorNombre: userName,
+        asignadoPor: body.asignadoPor ?? userId, fechaAsignacion: body.fechaAsignacion ?? now, fechaReserva: body.fechaReserva ?? now, now,
+      });
 
       // Bloque D: si Ventas/JefeSala reserva por este camino, crea la solicitud de aprobación
       // en la MISMA transacción (misma decisión que PATCH /api/units/:id — sin bypass).
       let reservaApprovalId: string | null = null;
       if (requiereAprobacionReserva(unit.estado, 'Reservado', userRole)) {
         reservaApprovalId = crypto.randomUUID();
-        await insertarSolicitudReserva(tx, { id: reservaApprovalId, userId, userName, unitId: id, projectId: unit.project_id, tipo: unit.type, numero: unit.numero });
+        await insertarSolicitudReserva(tx, { id: reservaApprovalId, userId, userName, unitId: id, projectId: unit.project_id, tipo: unit.type, numero: unit.numero, clienteId: body.clienteId });
       }
 
-      return { numero: unit.numero, type: unit.type, clienteNombre, clienteRut, projectId: unit.project_id, reservaApprovalId };
+      return { tipo: 'asignada', numero: unit.numero, type: unit.type, clienteNombre, clienteRut, reservaApprovalId };
     });
-    createAuditLog(userId, userName, userRole, 'Asignación', 'Unit', id, `${type} ${numero} asignada a ${clienteNombre} (RUT: ${clienteRut}) por ${userName}`);
-    createNotification({ paraRol: 'JefeSala', titulo: 'Unidad reservada', mensaje: `${userName} reservó ${type} ${numero} para ${clienteNombre}`, tipo: 'info', linkView: 'inventory', relatedId: id });
-    if (reservaApprovalId) notificarReservaPendiente({ approvalId: reservaApprovalId, userName, tipo: type, numero, clienteNombre });
+
+    if (r.tipo === 'reasignacion_solicitada') {
+      createAuditLog(userId, userName, userRole, 'Solicitud de reasignación', 'Unit', id, `${r.type} ${r.numero}: reasignación a ${r.clienteNombre} solicitada por ${userName}`);
+      for (const rol of ['Supervisor', 'Admin']) {
+        createNotification({
+          paraRol: rol, titulo: 'Solicitud de reasignación pendiente',
+          mensaje: `${userName} pide reasignar ${r.type} ${r.numero} a ${r.clienteNombre} — requiere tu aprobación`,
+          tipo: 'warning', linkView: 'approvals', relatedId: r.approvalId,
+        });
+      }
+      res.status(202).json({ ok: true, pendienteAprobacion: true, approvalId: r.approvalId });
+      return;
+    }
+
+    createAuditLog(userId, userName, userRole, 'Asignación', 'Unit', id, `${r.type} ${r.numero} asignada a ${r.clienteNombre} (RUT: ${r.clienteRut}) por ${userName}`);
+    createNotification({ paraRol: 'JefeSala', titulo: 'Unidad reservada', mensaje: `${userName} reservó ${r.type} ${r.numero} para ${r.clienteNombre}`, tipo: 'info', linkView: 'inventory', relatedId: id });
+    if (r.reservaApprovalId) notificarReservaPendiente({ approvalId: r.reservaApprovalId, userName, tipo: r.type, numero: r.numero, clienteNombre: r.clienteNombre });
     res.json({ ok: true });
   } catch (err: unknown) {
     const msg = (err as Error).message;
@@ -3529,6 +4047,14 @@ app.patch('/api/units/:id/assign', requireAuth, requireRole('Admin', 'JefeSala',
     if (msg?.startsWith('UNIT_NOT_AVAILABLE')) {
       const estado = msg.split(':')[1];
       res.status(409).json({ error: `La unidad ya no está disponible (estado: ${estado})`, code: 'UNIT_NOT_AVAILABLE' });
+      return;
+    }
+    if (msg === 'RESERVA_PENDIENTE') {
+      res.status(409).json({ error: 'La reserva de esta unidad está pendiente de aprobación: solo Jefe de Sala puede solicitar la reasignación.', code: 'RESERVA_PENDIENTE' });
+      return;
+    }
+    if (msg === 'REASIGNACION_PENDIENTE') {
+      res.status(409).json({ error: 'Ya hay una solicitud de reasignación pendiente para esta unidad.', code: 'REASIGNACION_PENDIENTE' });
       return;
     }
     throw err;
@@ -3554,6 +4080,7 @@ app.patch('/api/units/:id/unassign', requireAuth, requireRole('Admin', 'JefeSala
   // Al desistir/desasignar también se limpian los datos de reserva (fecha, vendedor, expiración),
   // si no la fecha de reserva quedaba pegada (bug reportado).
   // FIX P2-1: limpiar también descuento_pct y descuento_pendiente (igual que /liberar).
+  await cancelarDescuentoPendienteDeUnidad(db, req.params.id); // su solicitud queda sin efecto
   const result = await db.prepare(`UPDATE units SET cliente_id = NULL, asignado_por = NULL, fecha_asignacion = NULL, fecha_reserva = NULL, reserva_vendedor_id = NULL, reserva_expira = NULL, descuento_cliente = NULL, descuento_pct = 0, descuento_pendiente = 0, estado = 'Disponible', fecha_promesa = NULL, fecha_escritura = NULL, fecha_solicitud_credito = NULL, fecha_aprobacion_credito = NULL, fecha_termino_pago = NULL, fecha_alzamiento = NULL, fecha_entrega = NULL, fecha_pago = NULL, plan_pagos = '[]', total_pagado = 0, saldo_por_pagar = 0, historial_ocupacion = ?, updated_at = ? WHERE id = ?`)
     .run(JSON.stringify(updHistU), now, req.params.id);
   if (result.changes === 0) { res.status(404).json({ error: 'Unidad no encontrada' }); return; }
@@ -3580,6 +4107,7 @@ app.post('/api/units/:id/liberar', requireAuth, requireRole('Admin', 'JefeSala',
   const hist = (() => { try { return JSON.parse(unit.historial_ocupacion || '[]') as HistEntry[]; } catch { return [] as HistEntry[]; } })();
   const updHist = hist.map((h, idx) => idx === hist.length - 1 && !h.fechaFin ? { ...h, fechaFin: now, motivo: 'Liberación manual' } : h);
 
+  await cancelarDescuentoPendienteDeUnidad(db, req.params.id); // su solicitud queda sin efecto
   await db.prepare(`
     UPDATE units SET
       estado = 'Disponible',
