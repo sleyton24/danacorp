@@ -3919,7 +3919,7 @@ if (isMain) {
       await checkAprobacionesReservaVencidas();
       setInterval(() => { void checkReservasVencidas(); }, 60 * 60 * 1000);
       setInterval(() => { void checkAprobacionesReservaVencidas(); }, 60 * 60 * 1000);
-      const server = app.listen(PORT, () => {
+      const server = app.listen(PORT, '127.0.0.1', () => {
         console.log(`\n[DanaWorks Server] ✓ Escuchando en http://localhost:${PORT}`);
         console.log(`[DanaWorks Server] ✓ BD: PostgreSQL/${process.env.PGDATABASE || 'danacorp'}`);
         console.log(`[DanaWorks Server] ✓ CORS: ${FRONTEND_URL}\n`);
