@@ -26,7 +26,7 @@ function isValidRut(rut: string): boolean {
   const expectedChar = expected === 11 ? '0' : expected === 10 ? 'K' : String(expected);
   return dv === expectedChar;
 }
-import * as XLSX from 'xlsx';
+import { cargarXlsx, descargarXlsx } from '../utils/xlsxDescarga';
 
 interface ClientListProps {
   clients: Client[];
@@ -234,7 +234,8 @@ export const ClientList: React.FC<ClientListProps> = ({
     }
   };
 
-  const handleDownloadTemplate = () => {
+  const handleDownloadTemplate = async () => {
+    const XLSX = await cargarXlsx();
     const ws = XLSX.utils.aoa_to_sheet([
       CLIENT_TEMPLATE_HEADERS,
       ['Natural', 'Juan Perez', '12.345.678-9', 'juan@ejemplo.com', '912345678', 'Av Siempre Viva 123', 'Providencia', 'Santiago', 'Metropolitana', 'Ingeniero', '$1.000.000 - $2.000.000', '15-05-1985', 'Chilena', '', '', ''],
@@ -242,16 +243,17 @@ export const ClientList: React.FC<ClientListProps> = ({
     ]);
     const wb = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(wb, ws, "Clientes");
-    XLSX.writeFile(wb, "Plantilla_Carga_Clientes.xlsx");
+    descargarXlsx(XLSX, wb, "Plantilla_Carga_Clientes.xlsx");
   };
 
   const handleBulkFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (file) {
       const reader = new FileReader();
-      reader.onload = (evt) => {
+      reader.onload = async (evt) => {
         try {
           const data = evt.target?.result;
+          const XLSX = await cargarXlsx();
           const workbook = XLSX.read(data, { type: 'binary' });
           const sheet = workbook.Sheets[workbook.SheetNames[0]];
           const jsonData = XLSX.utils.sheet_to_json(sheet) as any[];
@@ -724,7 +726,7 @@ export const ClientList: React.FC<ClientListProps> = ({
                                           ? Date.now() <= new Date(q.fechaGenerada).getTime() + vigenciaDias * 24 * 60 * 60 * 1000
                                           : false;
                                         const isReservada = q.selectedUnits?.some(su => {
-                                          const u = units.find(u2 => u2.numero === su.numero);
+                                          const u = units.find(u2 => u2.type === su.type && u2.numero === su.numero);
                                           return u && ['Reservado', 'Promesado', 'Escriturado'].includes(u.estado);
                                         });
                                         return (

@@ -1,10 +1,13 @@
 import React, { useState } from 'react';
-import { Project, RealEstateUnit } from '../types';
-import { Lock, Unlock, Trash2, AlertTriangle, X, Building, Users, Loader2, PlusCircle, ArrowLeft } from 'lucide-react';
+import { Project, RealEstateUnit, User } from '../types';
+import { ProjectConfigSection } from './ProjectConfigSection';
+import { Lock, Unlock, Trash2, AlertTriangle, X, Building, Users, Loader2, PlusCircle, ArrowLeft, FileSpreadsheet } from 'lucide-react';
 
 // Trae SheetJS (carga masiva): se baja solo al abrir la creación, no al administrar.
 const ProjectCreationWizard = React.lazy(() =>
   import('./ProjectCreationWizard').then(m => ({ default: m.ProjectCreationWizard })));
+const ReimportacionModal = React.lazy(() =>
+  import('./ReimportacionModal').then(m => ({ default: m.ReimportacionModal })));
 
 interface ProjectAdministrationProps {
   projects: Project[];
@@ -13,6 +16,7 @@ interface ProjectAdministrationProps {
   onRefresh: () => Promise<void> | void;
   onCreateProject: (project: Project, units: RealEstateUnit[]) => void;
   showToast?: (message: string, type?: 'success' | 'error' | 'warning') => void;
+  currentUser: User;
 }
 
 export const ProjectAdministration: React.FC<ProjectAdministrationProps> = ({
@@ -21,6 +25,7 @@ export const ProjectAdministration: React.FC<ProjectAdministrationProps> = ({
   onRefresh,
   onCreateProject,
   showToast,
+  currentUser,
 }) => {
   // Sin proyectos no hay nada que administrar: se abre directo la creación.
   const [creando, setCreando] = useState(projects.length === 0);
@@ -31,11 +36,23 @@ export const ProjectAdministration: React.FC<ProjectAdministrationProps> = ({
   // Reabrir descongela un proyecto cerrado, asi que pide confirmacion. Terminar no: es
   // reversible y no destructivo. El motivo esta documentado en el commit del hallazgo.
   const [reabriendo, setReabriendo] = useState<Project | null>(null);
+  // Reimportación por Excel: el modal verifica (y el servidor exige) el proyecto limpio.
+  const [reimportando, setReimportando] = useState<Project | null>(null);
 
   const activos = projects.filter(p => !p.archivado);
   const archivados = projects.filter(p => p.archivado);
 
+  // Error del último intento de borrado, mostrado dentro del modal: el servidor explica el
+  // motivo (p. ej. unidades con promesa/escritura) y un toast genérico lo ocultaba.
+  const [errorEliminar, setErrorEliminar] = useState<string | null>(null);
+
   const token = () => localStorage.getItem('dw_token') || '';
+
+  /** Mensaje del servidor si lo hay; si no, uno genérico con el código HTTP. */
+  const mensajeDeError = async (res: Response, generico: string) => {
+    const data = await res.json().catch(() => null) as { error?: string } | null;
+    return data?.error || `${generico} (HTTP ${res.status})`;
+  };
 
   const toggleArchivado = async (project: Project) => {
     const archivar = !project.archivado;
@@ -51,12 +68,12 @@ export const ProjectAdministration: React.FC<ProjectAdministrationProps> = ({
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token()}` },
         body: JSON.stringify({ archivado: archivar }),
       });
-      if (!res.ok) throw new Error(String(res.status));
+      if (!res.ok) { showToast?.(await mensajeDeError(res, 'Error al cambiar el estado del proyecto'), 'error'); return; }
       setReabriendo(null);
       await onRefresh();
       showToast?.(archivar ? `"${project.nombre}" marcado como terminado` : `"${project.nombre}" reabierto para edición`);
     } catch {
-      showToast?.('Error al cambiar el estado del proyecto', 'error');
+      showToast?.('No se pudo conectar con el servidor', 'error');
     } finally {
       setBusyId(null);
     }
@@ -65,19 +82,20 @@ export const ProjectAdministration: React.FC<ProjectAdministrationProps> = ({
   const confirmarEliminar = async () => {
     if (!deleting || confirmText !== deleting.nombre) return;
     setBusyId(deleting.id);
+    setErrorEliminar(null);
     try {
       const res = await fetch(`/api/projects/${deleting.id}`, {
         method: 'DELETE',
         headers: { Authorization: `Bearer ${token()}` },
       });
-      if (!res.ok) throw new Error(String(res.status));
+      if (!res.ok) { setErrorEliminar(await mensajeDeError(res, 'Error al eliminar el proyecto')); return; }
       const nombre = deleting.nombre;
       setDeleting(null);
       setConfirmText('');
       await onRefresh();
       showToast?.(`Proyecto "${nombre}" eliminado`);
     } catch {
-      showToast?.('Error al eliminar el proyecto', 'error');
+      setErrorEliminar('No se pudo conectar con el servidor. El proyecto NO se eliminó.');
     } finally {
       setBusyId(null);
     }
@@ -111,6 +129,16 @@ export const ProjectAdministration: React.FC<ProjectAdministrationProps> = ({
           )}
         </div>
         <div className="flex items-center gap-2 shrink-0">
+          {!project.archivado && (
+            <button
+              onClick={() => setReimportando(project)}
+              disabled={ocupado}
+              title="Corregir la carga de modelos con un Excel nuevo (solo con el proyecto sin clientes ni ventas)"
+              className="px-3 py-2 text-sm font-medium rounded-lg border border-gray-200 dark:border-gray-600 text-gray-700 dark:text-gray-200 hover:bg-gray-50 dark:hover:bg-gray-700 disabled:opacity-50 flex items-center gap-2 transition-colors"
+            >
+              <FileSpreadsheet className="w-4 h-4" /> Reimportar
+            </button>
+          )}
           <button
             onClick={() => project.archivado ? setReabriendo(project) : toggleArchivado(project)}
             disabled={ocupado}
@@ -126,7 +154,7 @@ export const ProjectAdministration: React.FC<ProjectAdministrationProps> = ({
           {/* Flujo obligatorio de dos pasos: el backend responde 409 si el proyecto no está
               terminado, así que el botón se deshabilita en vez de producir un error confuso. */}
           <button
-            onClick={() => { setDeleting(project); setConfirmText(''); }}
+            onClick={() => { setDeleting(project); setConfirmText(''); setErrorEliminar(null); }}
             disabled={ocupado || !project.archivado}
             title={project.archivado ? 'Eliminar definitivamente' : 'Primero marca el proyecto como terminado'}
             className="px-3 py-2 text-sm font-medium rounded-lg text-red-600 hover:bg-red-50 disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-transparent flex items-center gap-2 transition-colors"
@@ -189,6 +217,23 @@ export const ProjectAdministration: React.FC<ProjectAdministrationProps> = ({
           </div>
           {archivados.map(p => <Fila key={p.id} project={p} />)}
         </div>
+      )}
+
+      {projects.length > 0 && (
+        <div className="mt-8">
+          <ProjectConfigSection projects={projects} currentUser={currentUser} showToast={showToast} />
+        </div>
+      )}
+
+      {reimportando && (
+        <React.Suspense fallback={null}>
+          <ReimportacionModal
+            project={reimportando}
+            onClose={() => setReimportando(null)}
+            onAplicado={onRefresh}
+            showToast={showToast}
+          />
+        </React.Suspense>
       )}
 
       {reabriendo && (
@@ -268,6 +313,13 @@ export const ProjectAdministration: React.FC<ProjectAdministrationProps> = ({
               onKeyDown={e => { if (e.key === 'Enter' && confirmText === deleting.nombre) void confirmarEliminar(); }}
               className="w-full px-3 py-2.5 border border-gray-300 dark:border-gray-600 dark:bg-gray-700 dark:text-white rounded-xl outline-none focus:ring-2 focus:ring-red-500 mb-4"
             />
+
+            {errorEliminar && (
+              <div className="flex gap-2 p-3 mb-4 rounded-xl bg-red-50 border border-red-200 text-sm text-red-700">
+                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                <span>{errorEliminar}</span>
+              </div>
+            )}
 
             <div className="flex justify-end gap-2">
               <button

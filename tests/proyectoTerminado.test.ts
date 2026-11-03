@@ -4,7 +4,7 @@ import request from 'supertest';
 /**
  * Proyecto terminado: solo lectura con descarga de reportes.
  *
- * El punto central es la matriz de los 23 endpoints de escritura: un endpoint olvidado es
+ * El punto central es la matriz de los 25 endpoints de escritura: un endpoint olvidado es
  * un agujero silencioso, así que se recorren todos con it.each y todos deben dar 409.
  * Mismo bootstrap que los otros tests de integración (schema aislado, seedUsers,
  * servidor en proceso).
@@ -115,7 +115,7 @@ afterAll(async () => {
   }
 });
 
-// ── La matriz: los 23 endpoints de escritura ────────────────────────────────
+// ── La matriz: los 25 endpoints de escritura ────────────────────────────────
 type Caso = {
   nombre: string;
   metodo: 'post' | 'patch' | 'delete';
@@ -148,6 +148,8 @@ const ENDPOINTS_BLOQUEADOS: Caso[] = [
   { nombre: 'PATCH /api/units/:id/assign', metodo: 'patch', ruta: pid => `/api/units/u-${pid}/assign`, body: pid => ({ clienteId: `c-${pid}` }) },
   { nombre: 'PATCH /api/units/:id/unassign', metodo: 'patch', ruta: pid => `/api/units/u-${pid}/unassign`, body: () => ({}) },
   { nombre: 'POST /api/units/:id/liberar', metodo: 'post', ruta: pid => `/api/units/u-${pid}/liberar`, body: () => ({}) },
+  { nombre: 'PATCH /api/units/:id/carga', metodo: 'patch', ruta: pid => `/api/units/u-${pid}/carga`, body: () => ({ programa: { piso: 3 }, motivo: 'test' }) },
+  { nombre: 'POST /api/projects/:id/reimportar-unidades', metodo: 'post', ruta: pid => `/api/projects/${pid}/reimportar-unidades`, body: () => ({ filas: [{ type: 'Departamento', numero: 'N' }] }) },
 ];
 
 const ejecutar = (caso: Caso, pid: string, nombreProyecto: string, token = adminToken) => {
@@ -157,8 +159,8 @@ const ejecutar = (caso: Caso, pid: string, nombreProyecto: string, token = admin
 };
 
 describe('Proyecto terminado — matriz de escritura bloqueada', () => {
-  it('la matriz cubre los 23 endpoints de escritura de la lista', () => {
-    expect(ENDPOINTS_BLOQUEADOS).toHaveLength(23);
+  it('la matriz cubre los 25 endpoints de escritura de la lista', () => {
+    expect(ENDPOINTS_BLOQUEADOS).toHaveLength(25);
   });
 
   it.each(ENDPOINTS_BLOQUEADOS.map(c => [c.nombre, c] as [string, Caso]))(
@@ -344,6 +346,9 @@ describe('Proyecto terminado — precondiciones del borrado', () => {
     try {
       const res = await request(app).delete(`/api/projects/${P_ROLLBACK}`).set(auth(adminToken));
       expect(res.status).toBeGreaterThanOrEqual(500);
+      // El Admin ve el motivo, no un "Error al eliminar" genérico.
+      expect(res.body.codigo).toBe('ERROR_ELIMINACION');
+      expect(res.body.error).toContain('no se borró nada');
 
       // Todo sigue en su lugar: el ROLLBACK revirtió los DELETE previos de la cascada.
       expect(await q('SELECT 1 FROM projects WHERE id = $1', [P_ROLLBACK])).toHaveLength(1);

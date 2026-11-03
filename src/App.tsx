@@ -7,6 +7,7 @@ import { ForcePasswordChange } from './components/ForcePasswordChange';
 import { ClientList } from './components/ClientList';
 import { UnitList } from './components/UnitList';
 import { UnitDetail } from './components/UnitDetail';
+import type { ParcheUnidad } from './components/CorreccionCargaModal';
 import { PriceManager } from './components/PriceManager';
 import { SummaryDashboard } from './components/SummaryDashboard';
 import { SettingsPanel } from './components/SettingsPanel';
@@ -999,6 +1000,12 @@ const App: React.FC = () => {
             users={users}
             onSelectClient={(id) => { setExpandedClientId(id); setCurrentView('clients'); setSelectedUnit(null); setUnitDetailHasChanges(false); }}
             proyectoTerminado={proyectoTerminado}
+            onUnidadesCorregidas={(parches: ParcheUnidad[]) => {
+              const porId = new Map<string, ParcheUnidad>(parches.map(p => [p.id, p]));
+              const aplicar = (u: RealEstateUnit) => { const p = porId.get(u.id); return p ? { ...u, ...p } : u; };
+              setUnits(prev => prev.map(aplicar));
+              setSelectedUnit(prev => prev && aplicar(prev));
+            }}
             onAssignClient={handleAssignUnit}
             onUnassignClient={handleUnassignUnit}
             showToast={showToast}
@@ -1065,6 +1072,7 @@ const App: React.FC = () => {
                   onRefresh={refreshProjectsAndData}
                   onCreateProject={handleCreateProject}
                   showToast={showToast}
+                  currentUser={currentUser}
                 />
               </React.Suspense>
             )}
@@ -1127,7 +1135,7 @@ const App: React.FC = () => {
             )}
             {renderView === 'gestion' && (
               <React.Suspense fallback={<LazyFallback />}>
-                <ProjectManagementView units={currentProjectUnits} projectId={currentProjectId} projectName={proyectoActual?.nombre} terminado={!!proyectoActual?.archivado} onSelectUnit={handleSelectUnitFromClient} showToast={showToast} />
+                <ProjectManagementView units={currentProjectUnits} clients={currentProjectClients} projectId={currentProjectId} projectName={proyectoActual?.nombre} terminado={!!proyectoActual?.archivado} onSelectUnit={handleSelectUnitFromClient} showToast={showToast} />
               </React.Suspense>
             )}
             {renderView === 'approvals' && (

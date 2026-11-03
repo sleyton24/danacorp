@@ -1,6 +1,7 @@
 import React, { useState, useMemo } from 'react';
 import { useMediaQuery } from '../hooks/useMediaQuery';
 import { RealEstateUnit, Client, User } from '../types';
+import { estaVinculadaA } from '../utils/analytics';
 import { formatUF } from '../utils/format';
 import {
   Search, Home, LayoutGrid, Car, Package, List,
@@ -41,11 +42,7 @@ export const UnitList: React.FC<UnitListProps> = ({ units, clients, currentUser,
   const getUnitOwner = (unit: RealEstateUnit): Client | undefined => {
     if (unit.clienteId) return clients.find(c => c.id === unit.clienteId);
     if (unit.type !== 'Departamento') {
-      const parent = units.find(u =>
-        u.type === 'Departamento' &&
-        (u.estacionamientos?.includes(unit.numero) ||
-         u.bodegas?.includes(unit.numero))
-      );
+      const parent = units.find(u => estaVinculadaA(u, unit));
       if (parent?.clienteId) return clients.find(c => c.id === parent.clienteId);
     }
     return undefined;
@@ -59,10 +56,7 @@ export const UnitList: React.FC<UnitListProps> = ({ units, clients, currentUser,
   const getEffectiveStatus = (unit: RealEstateUnit): string => {
     if (unit.type === 'Departamento') return unit.estado;
     
-    const parent = units.find(u => 
-        u.type === 'Departamento' && 
-        (u.estacionamientos.includes(unit.numero) || u.bodegas.includes(unit.numero))
-    );
+    const parent = units.find(u => estaVinculadaA(u, unit));
     
     if (parent) return parent.estado;
     
@@ -89,10 +83,7 @@ export const UnitList: React.FC<UnitListProps> = ({ units, clients, currentUser,
   };
 
   const getUnitAsociados = (unit: RealEstateUnit) => {
-      const parentDepto = units.find(u => 
-        u.type === 'Departamento' && 
-        (u.estacionamientos.includes(unit.numero) || u.bodegas.includes(unit.numero))
-      );
+      const parentDepto = units.find(u => estaVinculadaA(u, unit));
 
       if (unit.type === 'Departamento') {
           return (

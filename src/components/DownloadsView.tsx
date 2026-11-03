@@ -2,6 +2,7 @@ import React from 'react';
 import { RealEstateUnit, Client, Project } from '../types';
 import { Download, FileSpreadsheet, Info, CheckCircle2 } from 'lucide-react';
 import * as XLSX from 'xlsx';
+import { descargarXlsx } from '../utils/xlsxDescarga';
 import { sumarPagado, sumarComprometido } from '../utils/analytics';
 
 interface DownloadsViewProps {
@@ -118,7 +119,7 @@ export const DownloadsView: React.FC<DownloadsViewProps> = ({ units, clients, pr
     XLSX.utils.book_append_sheet(wb, ws, "Sábana de Datos");
     
     const fileName = `Sabana_Datos_${project?.nombre.replace(/\s+/g, '_') || 'Proyecto'}_${new Date().toISOString().split('T')[0]}.xlsx`;
-    XLSX.writeFile(wb, fileName);
+    descargarXlsx(XLSX, wb, fileName);
   };
 
   return (

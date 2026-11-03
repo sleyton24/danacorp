@@ -17,6 +17,12 @@ import 'dotenv/config';
 import { db, withTx, ping, pool, type Db } from './db';
 import { extractTransactionData } from './ai';
 import { canAccessProject, getProjectAccessDecision } from './projectAccess';
+import { saldosDePlan } from './planPagos';
+import {
+  CAMPOS_PROGRAMA, unidadDesdeFila, validarCambioVinculos, unidadesALiberar, vinculosCambiaron,
+  normalizarPrograma, diferencias, motivosNoLimpio, planificarReimportacion,
+  type UnidadCarga, type FilaReimportacion,
+} from './correccionCarga';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -463,7 +469,7 @@ async function liberarUnidad(unitId: string, motivo: string): Promise<{ numero: 
   const updHist = hist.map((h, idx) => idx === hist.length - 1 && !h.fechaFin ? { ...h, fechaFin: nowISO, motivo } : h);
   // P2.1: vaciar plan_pagos al liberar (mismo criterio que el reset de descuentos): el
   // cronograma pertenecía a la ocupación que se está cerrando; no debe quedar pegado a la unidad.
-  await db.prepare(`UPDATE units SET estado='Disponible', cliente_id=NULL, asignado_por=NULL, fecha_asignacion=NULL, descuento_cliente=NULL, descuento_pct=0, descuento_pendiente=0, reserva_vendedor_id=NULL, reserva_expira=NULL, fecha_reserva=NULL, fecha_promesa=NULL, fecha_escritura=NULL, fecha_solicitud_credito=NULL, fecha_aprobacion_credito=NULL, fecha_termino_pago=NULL, fecha_alzamiento=NULL, fecha_entrega=NULL, fecha_pago=NULL, plan_pagos='[]', historial_ocupacion=?, updated_at=? WHERE id=?`)
+  await db.prepare(`UPDATE units SET estado='Disponible', cliente_id=NULL, asignado_por=NULL, fecha_asignacion=NULL, descuento_cliente=NULL, descuento_pct=0, descuento_pendiente=0, reserva_vendedor_id=NULL, reserva_expira=NULL, fecha_reserva=NULL, fecha_promesa=NULL, fecha_escritura=NULL, fecha_solicitud_credito=NULL, fecha_aprobacion_credito=NULL, fecha_termino_pago=NULL, fecha_alzamiento=NULL, fecha_entrega=NULL, fecha_pago=NULL, plan_pagos='[]', total_pagado=0, saldo_por_pagar=0, historial_ocupacion=?, updated_at=? WHERE id=?`)
     .run(JSON.stringify(updHist), nowISO, unitId);
   if (u.cliente_id) await db.prepare(`UPDATE clients SET estado='Prospecto' WHERE id=?`).run(u.cliente_id);
   return u;
@@ -1952,7 +1958,9 @@ app.post('/api/approval-requests/:id/aprobar', requireAuth, requireRole('Admin',
       // 'modificar' matchea por uid (identidad estable de la fila), no por id (label
       // editable por el usuario, que puede ser justamente uno de los campos modificados).
       else if (datos.accion === 'modificar' && datos.pago) nextPlan = plan.map(p => (p as { uid?: string }).uid === (datos.pago as { uid?: string }).uid ? { ...p, ...datos.pago } : p);
-      await db.prepare('UPDATE units SET plan_pagos = ?, updated_at = ? WHERE id = ?').run(JSON.stringify(nextPlan), now, ar.unit_id as string);
+      const s = saldosDePlan(nextPlan);
+      await db.prepare('UPDATE units SET plan_pagos = ?, total_pagado = ?, saldo_por_pagar = ?, updated_at = ? WHERE id = ?')
+        .run(JSON.stringify(nextPlan), s.totalPagado, s.saldoPorPagar, now, ar.unit_id as string);
     }
   }
 
@@ -2314,32 +2322,43 @@ app.delete('/api/projects/:id', requireAuth, requireRole('Admin'), async (req, r
     }
   }
 
-  await withTx(async (tx) => {
-    // Las notificaciones se borran ANTES que sus entidades padre: los subselects
-    // necesitan que discount_requests / approval_requests / units / clients existan aún.
-    await tx.prepare(`
-      DELETE FROM notifications WHERE related_id IN (
-        SELECT id FROM discount_requests WHERE project_id = ?
-        UNION ALL SELECT id FROM approval_requests WHERE project_id = ?
-        UNION ALL SELECT id FROM units WHERE project_id = ?
-        UNION ALL SELECT id FROM clients WHERE project_id = ?
-      )`).run(id, id, id, id);
-    await tx.prepare('DELETE FROM payment_plans WHERE project_id = ?').run(id);
-    await tx.prepare('DELETE FROM approval_requests WHERE project_id = ?').run(id);
-    await tx.prepare('DELETE FROM discount_requests WHERE project_id = ?').run(id);
-    await tx.prepare('DELETE FROM price_history WHERE project_id = ?').run(id);
-    await tx.prepare('DELETE FROM quotation_drafts WHERE project_id = ?').run(id);
-    await tx.prepare('DELETE FROM units WHERE project_id = ?').run(id);
-    await tx.prepare('DELETE FROM clients WHERE project_id = ?').run(id);
-    await tx.prepare('DELETE FROM project_configs WHERE project_id = ?').run(id);
-    // Sin esto los usuarios quedan con el id de un proyecto inexistente en su
-    // allowlist, y canAccessProject compara contra basura. El operador `-` es no-op
-    // cuando el elemento no está, así que no hace falta filtrar con WHERE. NO usar el
-    // operador de existencia jsonb `?`: db.ts reescribe todo '?' como placeholder.
-    await tx.prepare(`UPDATE users SET assigned_project_ids = COALESCE(assigned_project_ids, '[]'::jsonb) - ?::text`)
-      .run(id);
-    await tx.prepare('DELETE FROM projects WHERE id = ?').run(id);
-  });
+  try {
+    await withTx(async (tx) => {
+      // Las notificaciones se borran ANTES que sus entidades padre: los subselects
+      // necesitan que discount_requests / approval_requests / units / clients existan aún.
+      await tx.prepare(`
+        DELETE FROM notifications WHERE related_id IN (
+          SELECT id FROM discount_requests WHERE project_id = ?
+          UNION ALL SELECT id FROM approval_requests WHERE project_id = ?
+          UNION ALL SELECT id FROM units WHERE project_id = ?
+          UNION ALL SELECT id FROM clients WHERE project_id = ?
+        )`).run(id, id, id, id);
+      await tx.prepare('DELETE FROM payment_plans WHERE project_id = ?').run(id);
+      await tx.prepare('DELETE FROM approval_requests WHERE project_id = ?').run(id);
+      await tx.prepare('DELETE FROM discount_requests WHERE project_id = ?').run(id);
+      await tx.prepare('DELETE FROM price_history WHERE project_id = ?').run(id);
+      await tx.prepare('DELETE FROM quotation_drafts WHERE project_id = ?').run(id);
+      await tx.prepare('DELETE FROM units WHERE project_id = ?').run(id);
+      await tx.prepare('DELETE FROM clients WHERE project_id = ?').run(id);
+      await tx.prepare('DELETE FROM project_configs WHERE project_id = ?').run(id);
+      // Sin esto los usuarios quedan con el id de un proyecto inexistente en su
+      // allowlist, y canAccessProject compara contra basura. El operador `-` es no-op
+      // cuando el elemento no está, así que no hace falta filtrar con WHERE. NO usar el
+      // operador de existencia jsonb `?`: db.ts reescribe todo '?' como placeholder.
+      await tx.prepare(`UPDATE users SET assigned_project_ids = COALESCE(assigned_project_ids, '[]'::jsonb) - ?::text`)
+        .run(id);
+      await tx.prepare('DELETE FROM projects WHERE id = ?').run(id);
+    });
+  } catch (err) {
+    // Sin esto el error caía al handler genérico y el Admin solo veía "Error al eliminar":
+    // el detalle queda en el log del servidor y en la respuesta. El ROLLBACK ya dejó todo intacto.
+    console.error(`[delete-project] falló la eliminación de ${id}:`, err);
+    res.status(500).json({
+      error: `No se pudo eliminar el proyecto "${project.nombre}" (no se borró nada): ${(err as Error).message}`,
+      codigo: 'ERROR_ELIMINACION',
+    });
+    return;
+  }
 
   // Después del COMMIT: un unlink no se revierte con ROLLBACK, así que si la transacción
   // hubiera fallado los archivos siguen ahí junto a sus filas. Cada uno en su try/catch
@@ -2904,6 +2923,181 @@ app.post('/api/units', requireAuth, requireRole('Admin'), bloquearSiTerminado(de
   res.json({ id, ...body });
 });
 
+// ── Corrección de datos de carga (correccionCarga.ts) ──────────────────────────
+
+/** Unidades del proyecto con lo que necesitan las validaciones de carga. */
+async function unidadesParaCarga(projectId: string, q: Db = db) {
+  const rows = await q.prepare(
+    `SELECT id, type, numero, estado, cliente_id, bodegas, estacionamientos, superficie, terraza,
+            piso, orientacion, dormitorios, banos, precio_lista
+       FROM units WHERE project_id = ?`,
+  ).all(projectId) as Array<Record<string, unknown>>;
+  return rows.map(r => ({
+    ...unidadDesdeFila(r),
+    superficie: r.superficie, terraza: r.terraza, piso: r.piso, orientacion: r.orientacion,
+    dormitorios: r.dormitorios, banos: r.banos,
+    precioLista: r.precio_lista,
+  })) as Array<UnidadCarga & Record<string, unknown>>;
+}
+
+/** Bodegas/estacionamientos que quedan sin departamento: 'Asignado' → 'Libre Asignación'. */
+async function liberarUnidades(q: Db, ids: string[], now: string) {
+  for (const id of ids) {
+    await q.prepare(`UPDATE units SET estado = 'Libre Asignación', updated_at = ? WHERE id = ? AND estado = 'Asignado'`).run(now, id);
+  }
+}
+
+/** SET de columnas para los campos corregidos (claves JS de programa y vínculos). */
+function setDeCorreccion(valores: Record<string, unknown>) {
+  const updates: string[] = [];
+  const params: Array<string | number | null> = [];
+  for (const [campo, valor] of Object.entries(valores)) {
+    if (campo === 'bodegas' || campo === 'estacionamientos') {
+      updates.push(`${campo} = ?`); params.push(JSON.stringify(valor));
+    } else if (campo === 'precioLista') {
+      updates.push('precio_lista = ?', 'precio_venta = ?'); params.push(valor as number, valor as number);
+    } else if (CAMPOS_PROGRAMA[campo]) {
+      updates.push(`${CAMPOS_PROGRAMA[campo]} = ?`); params.push(valor as string | number | null);
+    }
+  }
+  return { updates, params };
+}
+
+const describirCambios = (cambios: Array<{ campo: string; antes: unknown; despues: unknown }>) =>
+  cambios.map(c => `${c.campo}: ${JSON.stringify(c.antes)} → ${JSON.stringify(c.despues)}`).join('; ');
+
+/**
+ * Corrección de una unidad mal cargada: datos de programa y vínculos. Solo Admin, con
+ * motivo obligatorio y registro antes → después en la bitácora. Las reglas de vínculos
+ * son las mismas que aplica el PATCH normal.
+ */
+app.patch('/api/units/:id/carga', requireAuth, requireRole('Admin'), bloquearSiTerminado(desdeTabla('units')), async (req, res) => {
+  const body = req.body as { programa?: Record<string, unknown>; bodegas?: unknown[]; estacionamientos?: unknown[]; motivo?: string };
+  const userId = (req as AuthenticatedRequest).userId;
+  const userRole = (req as AuthenticatedRequest).userRole;
+  const motivo = typeof body.motivo === 'string' ? body.motivo.trim() : '';
+  if (!motivo) { res.status(400).json({ error: 'El motivo de la corrección es obligatorio.' }); return; }
+
+  const existing = await db.prepare('SELECT project_id FROM units WHERE id = ?').get(req.params.id) as { project_id: string } | undefined;
+  if (!existing) { res.status(404).json({ error: 'Unidad no encontrada' }); return; }
+  await auditProjectAccess(req, existing.project_id, 'PATCH /api/units/:id/carga');
+
+  const { valores, errores: errPrograma } = normalizarPrograma(body.programa ?? {});
+  if (errPrograma.length > 0) { res.status(400).json({ error: errPrograma.join(' ') }); return; }
+
+  const proyecto = await unidadesParaCarga(existing.project_id);
+  const actual = proyecto.find(u => u.id === req.params.id)!;
+  const despues: Record<string, unknown> = { ...valores };
+  let liberar: string[] = [];
+  if ('bodegas' in body || 'estacionamientos' in body) {
+    const nuevos = {
+      bodegas: 'bodegas' in body ? (body.bodegas ?? []).map(String) : actual.bodegas,
+      estacionamientos: 'estacionamientos' in body ? (body.estacionamientos ?? []).map(String) : actual.estacionamientos,
+    };
+    const errores = validarCambioVinculos(actual, nuevos, proyecto);
+    if (errores.length > 0) { res.status(409).json({ error: errores.join(' ') }); return; }
+    if (vinculosCambiaron(actual, nuevos)) {
+      despues.bodegas = nuevos.bodegas;
+      despues.estacionamientos = nuevos.estacionamientos;
+      liberar = unidadesALiberar(actual, nuevos, proyecto);
+    }
+  }
+
+  const cambios = diferencias(actual, despues);
+  if (cambios.length === 0) { res.json({ ok: true, cambios: [], unidades: [] }); return; }
+
+  const now = new Date().toISOString();
+  const { updates, params } = setDeCorreccion(Object.fromEntries(cambios.map(c => [c.campo, c.despues])));
+  await withTx(async (tx) => {
+    await tx.prepare(`UPDATE units SET ${updates.join(', ')}, updated_at = ? WHERE id = ?`).run(...params, now, req.params.id);
+    await liberarUnidades(tx, liberar, now);
+  });
+
+  const userName = (await getUserById(userId))?.name || '';
+  createAuditLog(userId, userName, userRole, 'Inventario:Corrección de carga', 'Unit', req.params.id,
+    `${actual.type} ${actual.numero} — ${describirCambios(cambios)} — Motivo: ${motivo}`);
+
+  res.json({
+    ok: true,
+    cambios,
+    unidades: [
+      { id: req.params.id, ...Object.fromEntries(cambios.map(c => [c.campo, c.despues])) },
+      ...liberar.map(id => ({ id, estado: 'Libre Asignación' })),
+    ],
+  });
+});
+
+/** Conteos que deciden si el proyecto sigue "100% limpio" para reimportar. */
+async function motivosProyectoNoLimpio(projectId: string): Promise<string[]> {
+  await ensureApprovalsTable();
+  const contar = async (sql: string) => Number((await db.prepare(sql).get(projectId) as { n: unknown }).n);
+  return motivosNoLimpio({
+    clientes: await contar('SELECT COUNT(*) AS n FROM clients WHERE project_id = ?'),
+    unidadesConCliente: await contar('SELECT COUNT(*) AS n FROM units WHERE project_id = ? AND cliente_id IS NOT NULL'),
+    unidadesVendidas: await contar(`SELECT COUNT(*) AS n FROM units WHERE project_id = ? AND estado IN ('Reservado', 'Promesado', 'Escriturado')`),
+    cotizaciones: await contar('SELECT COUNT(*) AS n FROM quotation_drafts WHERE project_id = ?'),
+    solicitudesDescuento: await contar('SELECT COUNT(*) AS n FROM discount_requests WHERE project_id = ?'),
+    solicitudesAprobacion: await contar('SELECT COUNT(*) AS n FROM approval_requests WHERE project_id = ?'),
+  });
+}
+
+app.get('/api/projects/:id/reimportacion', requireAuth, requireRole('Admin'), async (req, res) => {
+  const motivos = await motivosProyectoNoLimpio(req.params.id);
+  res.json({ habilitada: motivos.length === 0, motivos });
+});
+
+/**
+ * Reimportación de la carga de modelos sobre un proyecto existente. Solo con el proyecto
+ * 100% limpio (sin clientes ni ventas). `aplicar: false` devuelve el plan (vista previa);
+ * `aplicar: true` lo aplica entero en una transacción, o nada si hay errores.
+ */
+app.post('/api/projects/:id/reimportar-unidades', requireAuth, requireRole('Admin'), bloquearSiTerminado(desdeParams('id')), async (req, res) => {
+  const { filas, aplicar, motivo } = req.body as { filas?: FilaReimportacion[]; aplicar?: boolean; motivo?: string };
+  const userId = (req as AuthenticatedRequest).userId;
+  const userRole = (req as AuthenticatedRequest).userRole;
+  if (!Array.isArray(filas) || filas.length === 0) { res.status(400).json({ error: 'El Excel no trae filas.' }); return; }
+
+  const motivos = await motivosProyectoNoLimpio(req.params.id);
+  if (motivos.length > 0) {
+    res.status(409).json({ error: `La reimportación solo se permite con el proyecto limpio. Hay: ${motivos.join(', ')}.`, motivos });
+    return;
+  }
+
+  const plan = planificarReimportacion(
+    filas.map(f => ({ ...f, type: String(f.type), numero: String(f.numero).trim() })),
+    await unidadesParaCarga(req.params.id),
+  );
+  if (!aplicar) { res.json(plan); return; }
+
+  if (plan.errores.length > 0) { res.status(400).json({ error: 'El Excel tiene errores; no se aplicó ningún cambio.', ...plan }); return; }
+  const motivoTxt = typeof motivo === 'string' ? motivo.trim() : '';
+  if (!motivoTxt) { res.status(400).json({ error: 'El motivo de la corrección es obligatorio.' }); return; }
+
+  const now = new Date().toISOString();
+  const userName = (await getUserById(userId))?.name || '';
+  await withTx(async (tx) => {
+    for (const c of plan.cambios) {
+      const { updates, params } = setDeCorreccion(c.valores);
+      await tx.prepare(`UPDATE units SET ${updates.join(', ')}, updated_at = ? WHERE id = ?`).run(...params, now, c.unitId);
+      const precio = c.cambios.find(x => x.campo === 'precioLista');
+      if (precio) {
+        const anterior = Number(precio.antes) || 0, nuevo = Number(precio.despues);
+        const pct = anterior > 0 ? Math.round(((nuevo - anterior) / anterior) * 10000) / 100 : 0;
+        await tx.prepare(
+          'INSERT INTO price_history (id, unit_id, project_id, precio_anterior, precio_nuevo, variacion_pct, motivo, usuario_id, usuario_nombre, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        ).run(crypto.randomUUID(), c.unitId, req.params.id, anterior, nuevo, pct, `Reimportación de carga — ${motivoTxt}`, userId, userName, now);
+      }
+    }
+    await liberarUnidades(tx, plan.liberadas, now);
+  });
+
+  for (const c of plan.cambios) {
+    createAuditLog(userId, userName, userRole, 'Inventario:Corrección de carga', 'Unit', c.unitId,
+      `${c.type} ${c.numero} (reimportación Excel) — ${describirCambios(c.cambios)} — Motivo: ${motivoTxt}`);
+  }
+  res.json({ ok: true, aplicados: plan.cambios.length, liberadas: plan.liberadas.length });
+});
+
 // REGLA: todo cambio en UnitDetail debe pasar por performSave(). Este mapa debe incluir
 // TODOS los campos editables de la unidad: lo que no está acá se descarta EN SILENCIO
 // (el PATCH responde 200 y el dato nunca llega a la BD). Nunca eliminar campos del mapa
@@ -3034,6 +3228,25 @@ app.patch('/api/units/:id', requireAuth, requireRole('Admin', 'JefeSala', 'Super
     }
   }
 
+  // ── Vínculos bodega/estacionamiento ────────────────────────────────────────
+  // Mismas reglas que la corrección de carga (correccionCarga.ts): tipo correcto, unidad
+  // existente y libre, y bloqueo en deptos Promesados/Escriturados. Solo se evalúa si los
+  // vínculos realmente cambian: un guardado que los reenvía iguales no se rechaza.
+  let liberarIds: string[] = [];
+  if ('bodegas' in body || 'estacionamientos' in body) {
+    const antes = unidadDesdeFila(existing);
+    const nuevos = {
+      bodegas: 'bodegas' in body ? (body.bodegas as unknown[] ?? []).map(String) : antes.bodegas,
+      estacionamientos: 'estacionamientos' in body ? (body.estacionamientos as unknown[] ?? []).map(String) : antes.estacionamientos,
+    };
+    if (vinculosCambiaron(antes, nuevos)) {
+      const proyecto = await unidadesParaCarga(existing.project_id as string);
+      const errores = validarCambioVinculos(antes, nuevos, proyecto);
+      if (errores.length > 0) { res.status(409).json({ error: errores.join(' ') }); return; }
+      liberarIds = unidadesALiberar(antes, nuevos, proyecto);
+    }
+  }
+
   const updates: string[] = [];
   // boolean además de string|number|null: las columnas *_on de la forma de pago son
   // BOOLEAN en Postgres y node-postgres necesita recibir el booleano, no 1/0.
@@ -3158,6 +3371,12 @@ app.patch('/api/units/:id', requireAuth, requireRole('Admin', 'JefeSala', 'Super
 
   await withTx(async (tx) => {
     await tx.prepare(`UPDATE units SET ${updates.join(', ')} WHERE id = ?`).run(...params);
+    await liberarUnidades(tx, liberarIds, now);
+    // Los totales salen del plan guardado, no de lo que mande el cliente (planPagos.ts).
+    if ('planPagos' in body) {
+      const s = saldosDePlan(body.planPagos);
+      await tx.prepare('UPDATE units SET total_pagado = ?, saldo_por_pagar = ? WHERE id = ?').run(s.totalPagado, s.saldoPorPagar, req.params.id);
+    }
     if (needsReservaApproval && reservaApprovalId) {
       await insertarSolicitudReserva(tx, { id: reservaApprovalId, userId, userName, unitId: req.params.id, projectId: existing.project_id as string | null, tipo: existing.type as string, numero: existing.numero as string });
     }
@@ -3183,7 +3402,7 @@ app.patch('/api/units/:id', requireAuth, requireRole('Admin', 'JefeSala', 'Super
     type HistEntry = { fechaFin?: string; [k: string]: unknown };
     const hist = (() => { try { return JSON.parse((existing.historial_ocupacion as string) || '[]') as HistEntry[]; } catch { return [] as HistEntry[]; } })();
     const updHist = hist.map((h, idx) => idx === hist.length - 1 && !h.fechaFin ? { ...h, fechaFin: now, motivo: 'Resciliación' } : h);
-    await db.prepare(`UPDATE units SET historial_ocupacion = ?, cliente_id = NULL, asignado_por = NULL, fecha_asignacion = NULL, descuento_cliente = NULL, reserva_vendedor_id = NULL, reserva_expira = NULL, fecha_promesa = NULL, fecha_escritura = NULL, fecha_solicitud_credito = NULL, fecha_aprobacion_credito = NULL, fecha_termino_pago = NULL, fecha_alzamiento = NULL, fecha_entrega = NULL, fecha_pago = NULL, plan_pagos = '[]', updated_at = ? WHERE id = ?`)
+    await db.prepare(`UPDATE units SET historial_ocupacion = ?, cliente_id = NULL, asignado_por = NULL, fecha_asignacion = NULL, descuento_cliente = NULL, reserva_vendedor_id = NULL, reserva_expira = NULL, fecha_promesa = NULL, fecha_escritura = NULL, fecha_solicitud_credito = NULL, fecha_aprobacion_credito = NULL, fecha_termino_pago = NULL, fecha_alzamiento = NULL, fecha_entrega = NULL, fecha_pago = NULL, plan_pagos = '[]', total_pagado = 0, saldo_por_pagar = 0, updated_at = ? WHERE id = ?`)
       .run(JSON.stringify(updHist), now, req.params.id);
     createAuditLog(userId, userName, userRole, 'Resciliación', 'Unit', req.params.id, `Unidad ${existing.type as string} ${existing.numero as string} resciliada por ${userName}${clienteNombreUnit ? ` — cliente: ${clienteNombreUnit}` : ''}`);
     createNotification({ paraRol: 'JefeSala', titulo: 'Resciliación registrada', mensaje: `${existing.type as string} ${existing.numero as string} fue resciliada por ${userName}${clienteNombreUnit ? ` — Cliente: ${clienteNombreUnit}` : ''}`, tipo: 'warning', linkView: 'inventory', relatedId: req.params.id });
@@ -3194,7 +3413,7 @@ app.patch('/api/units/:id', requireAuth, requireRole('Admin', 'JefeSala', 'Super
     type HistEntry = { fechaFin?: string; [k: string]: unknown };
     const hist = (() => { try { return JSON.parse((existing.historial_ocupacion as string) || '[]') as HistEntry[]; } catch { return [] as HistEntry[]; } })();
     const updHist = hist.map((h, idx) => idx === hist.length - 1 && !h.fechaFin ? { ...h, fechaFin: now, motivo: 'Liberación' } : h);
-    await db.prepare(`UPDATE units SET historial_ocupacion = ?, cliente_id = NULL, asignado_por = NULL, fecha_asignacion = NULL, descuento_cliente = NULL, reserva_vendedor_id = NULL, reserva_expira = NULL, fecha_promesa = NULL, fecha_escritura = NULL, fecha_solicitud_credito = NULL, fecha_aprobacion_credito = NULL, fecha_termino_pago = NULL, fecha_alzamiento = NULL, fecha_entrega = NULL, fecha_pago = NULL, plan_pagos = '[]', updated_at = ? WHERE id = ?`)
+    await db.prepare(`UPDATE units SET historial_ocupacion = ?, cliente_id = NULL, asignado_por = NULL, fecha_asignacion = NULL, descuento_cliente = NULL, reserva_vendedor_id = NULL, reserva_expira = NULL, fecha_promesa = NULL, fecha_escritura = NULL, fecha_solicitud_credito = NULL, fecha_aprobacion_credito = NULL, fecha_termino_pago = NULL, fecha_alzamiento = NULL, fecha_entrega = NULL, fecha_pago = NULL, plan_pagos = '[]', total_pagado = 0, saldo_por_pagar = 0, updated_at = ? WHERE id = ?`)
       .run(JSON.stringify(updHist), now, req.params.id);
     createAuditLog(userId, userName, userRole, 'Liberación', 'Unit', req.params.id, `Unidad ${existing.type as string} ${existing.numero as string} liberada por ${userName}${clienteNombreUnit ? ` — cliente: ${clienteNombreUnit}` : ''}`);
     createNotification({ paraRol: 'JefeSala', titulo: 'Liberación de reserva', mensaje: `${existing.type as string} ${existing.numero as string} fue liberada por ${userName}${clienteNombreUnit ? ` — Cliente: ${clienteNombreUnit}` : ''}`, tipo: 'warning', linkView: 'inventory', relatedId: req.params.id });
@@ -3335,7 +3554,7 @@ app.patch('/api/units/:id/unassign', requireAuth, requireRole('Admin', 'JefeSala
   // Al desistir/desasignar también se limpian los datos de reserva (fecha, vendedor, expiración),
   // si no la fecha de reserva quedaba pegada (bug reportado).
   // FIX P2-1: limpiar también descuento_pct y descuento_pendiente (igual que /liberar).
-  const result = await db.prepare(`UPDATE units SET cliente_id = NULL, asignado_por = NULL, fecha_asignacion = NULL, fecha_reserva = NULL, reserva_vendedor_id = NULL, reserva_expira = NULL, descuento_cliente = NULL, descuento_pct = 0, descuento_pendiente = 0, estado = 'Disponible', fecha_promesa = NULL, fecha_escritura = NULL, fecha_solicitud_credito = NULL, fecha_aprobacion_credito = NULL, fecha_termino_pago = NULL, fecha_alzamiento = NULL, fecha_entrega = NULL, fecha_pago = NULL, plan_pagos = '[]', historial_ocupacion = ?, updated_at = ? WHERE id = ?`)
+  const result = await db.prepare(`UPDATE units SET cliente_id = NULL, asignado_por = NULL, fecha_asignacion = NULL, fecha_reserva = NULL, reserva_vendedor_id = NULL, reserva_expira = NULL, descuento_cliente = NULL, descuento_pct = 0, descuento_pendiente = 0, estado = 'Disponible', fecha_promesa = NULL, fecha_escritura = NULL, fecha_solicitud_credito = NULL, fecha_aprobacion_credito = NULL, fecha_termino_pago = NULL, fecha_alzamiento = NULL, fecha_entrega = NULL, fecha_pago = NULL, plan_pagos = '[]', total_pagado = 0, saldo_por_pagar = 0, historial_ocupacion = ?, updated_at = ? WHERE id = ?`)
     .run(JSON.stringify(updHistU), now, req.params.id);
   if (result.changes === 0) { res.status(404).json({ error: 'Unidad no encontrada' }); return; }
   const unitDesc = unitBeforeUnassign ? `${unitBeforeUnassign.type} ${unitBeforeUnassign.numero}` : req.params.id;
@@ -3381,7 +3600,7 @@ app.post('/api/units/:id/liberar', requireAuth, requireRole('Admin', 'JefeSala',
       descuento_cliente = NULL,
       reserva_vendedor_id = NULL,
       reserva_expira = NULL,
-      plan_pagos = '[]',
+      plan_pagos = '[]', total_pagado = 0, saldo_por_pagar = 0,
       historial_ocupacion = ?,
       updated_at = ?
     WHERE id = ?
@@ -3603,6 +3822,26 @@ if (isMain) {
       // ── Metas comerciales (Gestión del Proyecto) ─────────────────────────
       await db.prepare(`ALTER TABLE project_configs ADD COLUMN IF NOT EXISTS meta_uf DOUBLE PRECISION`).run();
       await db.prepare(`ALTER TABLE project_configs ADD COLUMN IF NOT EXISTS fecha_objetivo_venta TEXT`).run();
+      // ── Saldos del plan de pagos: corrección única de lo ya guardado ─────
+      // Desde ahora el servidor recalcula total_pagado / saldo_por_pagar en cada escritura
+      // del plan; esto alinea una sola vez las filas viejas (solo las que difieren).
+      {
+        const done = await db.prepare("SELECT value FROM app_state WHERE key = 'migration_saldos_plan_v1'").get() as { value: string } | undefined;
+        if (!done) {
+          const filas = await db.prepare('SELECT id, plan_pagos, total_pagado, saldo_por_pagar FROM units').all() as
+            Array<{ id: string; plan_pagos: unknown; total_pagado: number | null; saldo_por_pagar: number | null }>;
+          let corregidas = 0;
+          for (const f of filas) {
+            const s = saldosDePlan(f.plan_pagos);
+            const igual = (a: number | null, b: number) => Math.abs((Number(a) || 0) - b) < 0.005;
+            if (igual(f.total_pagado, s.totalPagado) && igual(f.saldo_por_pagar, s.saldoPorPagar)) continue;
+            await db.prepare('UPDATE units SET total_pagado = ?, saldo_por_pagar = ? WHERE id = ?').run(s.totalPagado, s.saldoPorPagar, f.id);
+            corregidas++;
+          }
+          console.log(`[Migration] saldos del plan de pagos: ${corregidas} de ${filas.length} unidades corregidas`);
+          await db.prepare("INSERT INTO app_state (key, value) VALUES ('migration_saldos_plan_v1', 'true') ON CONFLICT(key) DO UPDATE SET value = 'true'").run();
+        }
+      }
       // Port ÚNICO del dato de reserva desde la columna mal nombrada duracion_cotizacion_dias.
       // Guardado con flag para no re-machacar ediciones futuras (init() corre en cada arranque).
       {

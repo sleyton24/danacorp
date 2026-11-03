@@ -1,14 +1,17 @@
-import React, { useMemo } from 'react';
-import { TrendingUp, Wallet, FileSignature, AlertTriangle, CalendarRange } from 'lucide-react';
-import { RealEstateUnit } from '../types';
+import React, { useMemo, useState } from 'react';
+import { TrendingUp, Wallet, FileSignature, AlertTriangle, CalendarRange, Timer, FileSpreadsheet, FileDown } from 'lucide-react';
+import { Client, RealEstateUnit } from '../types';
 import { formatUF } from '../utils/format';
-import { calcularKpisGestion } from '../utils/gestionKpis';
+import { calcularKpisGestion, calcularProcesoVenta, calcularAvanceMeta } from '../utils/gestionKpis';
+import { filasReporte, exportarExcel, exportarPdf } from '../utils/exportarGestion';
 import { TarjetaKpi } from './analitica/TarjetaKpi';
-import { MetasProyecto } from './gestion/MetasProyecto';
+import { MetasProyecto, useMetasProyecto } from './gestion/MetasProyecto';
 import { FlujoPeriodo } from './gestion/FlujoPeriodo';
 
 interface ProjectManagementViewProps {
   units: RealEstateUnit[];
+  /** Clientes del proyecto actual (para desistimientos). */
+  clients?: Client[];
   projectId?: string | null;
   projectName?: string;
   /** Proyecto terminado: metas en solo lectura. */
@@ -52,16 +55,46 @@ const Avance: React.FC<{ label: string; pct: number; detalle: string; color: str
  * de negocio — avance comercial, ingresos/cobranza y escrituración. Todo es acumulado
  * salvo la velocidad de venta (promedio de los últimos 6 meses) y la serie mensual.
  */
-export const ProjectManagementView: React.FC<ProjectManagementViewProps> = ({ units, projectId, projectName, terminado, onSelectUnit, showToast }) => {
+export const ProjectManagementView: React.FC<ProjectManagementViewProps> = ({ units, clients = [], projectId, projectName, terminado, onSelectUnit, showToast }) => {
   const k = useMemo(() => calcularKpisGestion(units, new Date()), [units]);
+  const proceso = useMemo(() => calcularProcesoVenta(units, clients, new Date()), [units, clients]);
+  const { metas, setMetas, cargando: cargandoMetas } = useMetasProyecto(projectId);
   const { comercial: c, cobranza: cb, escrituracion: e } = k;
   const maxSerie = Math.max(1, ...c.serie.map(p => Math.max(p.ventas, p.escrituras)));
+  const [exportando, setExportando] = useState<'xlsx' | 'pdf' | null>(null);
+
+  const exportar = async (formato: 'xlsx' | 'pdf') => {
+    setExportando(formato);
+    try {
+      const filas = filasReporte(k, proceso, metas, calcularAvanceMeta(k, metas, new Date()));
+      const nombre = projectName || 'proyecto';
+      if (formato === 'xlsx') await exportarExcel(nombre, filas, k);
+      else await exportarPdf(nombre, filas, k);
+    } catch (err) {
+      console.error('[exportar gestión]', err);
+      showToast?.('No se pudo generar el archivo', 'error');
+    } finally {
+      setExportando(null);
+    }
+  };
 
   return (
     <div className="space-y-6 animate-fade-in pb-10">
-      <div>
-        <h2 className="text-2xl font-bold text-gray-800">Gestión del Proyecto{projectName ? ` · ${projectName}` : ''}</h2>
-        <p className="text-gray-500 text-sm mt-1">KPIs de negocio: avance comercial, ingresos y cobranza, y escrituración.</p>
+      <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-3">
+        <div>
+          <h2 className="text-2xl font-bold text-gray-800">Gestión del Proyecto{projectName ? ` · ${projectName}` : ''}</h2>
+          <p className="text-gray-500 text-sm mt-1">KPIs de negocio: avance comercial, ingresos y cobranza, y escrituración.</p>
+        </div>
+        <div className="flex gap-2 shrink-0">
+          <button onClick={() => exportar('xlsx')} disabled={exportando !== null}
+            className="px-3 min-h-[40px] text-sm rounded-lg border border-gray-200 bg-white text-gray-700 hover:bg-gray-50 flex items-center gap-1.5 disabled:opacity-50">
+            <FileSpreadsheet className="w-4 h-4 text-emerald-600" /> {exportando === 'xlsx' ? 'Generando…' : 'Excel'}
+          </button>
+          <button onClick={() => exportar('pdf')} disabled={exportando !== null}
+            className="px-3 min-h-[40px] text-sm rounded-lg border border-gray-200 bg-white text-gray-700 hover:bg-gray-50 flex items-center gap-1.5 disabled:opacity-50">
+            <FileDown className="w-4 h-4 text-red-600" /> {exportando === 'pdf' ? 'Generando…' : 'PDF'}
+          </button>
+        </div>
       </div>
 
       {/* Titulares */}
@@ -74,7 +107,10 @@ export const ProjectManagementView: React.FC<ProjectManagementViewProps> = ({ un
           detalle={`${e.escrituradas} escrituras · ${e.porEscriturar} promesas por escriturar`} />
       </div>
 
-      {projectId && <MetasProyecto key={projectId} projectId={projectId} kpis={k} soloLectura={terminado} showToast={showToast} />}
+      {projectId && (
+        <MetasProyecto key={projectId} projectId={projectId} kpis={k} metas={metas} cargando={cargandoMetas}
+          onMetasGuardadas={setMetas} soloLectura={terminado} showToast={showToast} />
+      )}
 
       <Seccion titulo="En el período" icono={CalendarRange}>
         <FlujoPeriodo units={units} />
@@ -163,6 +199,21 @@ export const ProjectManagementView: React.FC<ProjectManagementViewProps> = ({ un
           <TarjetaKpi label="Crédito aprobado" valor={`${e.conCreditoAprobado} / ${e.porEscriturar}`} sub="promesas listas para escriturar" />
           <TarjetaKpi label="Plazo promesa → escritura"
             valor={e.plazoPromedioDias === null ? '—' : `${e.plazoPromedioDias} días`} sub="promedio de lo escriturado" />
+        </div>
+      </Seccion>
+
+      <Seccion titulo="Proceso de venta" icono={Timer}>
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+          <TarjetaKpi label="Reserva → promesa"
+            valor={proceso.reservaAPromesaDias === null ? '—' : `${proceso.reservaAPromesaDias} días`} sub="promedio de lo vendido" />
+          <TarjetaKpi label="Reservas vencidas" valor={`${proceso.reservasVencidas} / ${proceso.reservasVigentes}`}
+            sub="reservas con plazo cumplido sin promesa" />
+          <TarjetaKpi label="Desistimiento"
+            valor={proceso.tasaDesistimiento === null ? '—' : `${fmt1(proceso.tasaDesistimiento)}%`}
+            sub={`${proceso.desistidos} desistidos · ${proceso.cerrados} cerrados`} />
+          <TarjetaKpi label="Descuento sobre lista"
+            valor={proceso.descuentoPromedioPct === null ? '—' : `${fmt1(proceso.descuentoPromedioPct)}%`}
+            sub={`${fmt(proceso.ufCedida)} UF cedidas · ${proceso.unidadesConDescuento} unidades`} />
         </div>
       </Seccion>
     </div>

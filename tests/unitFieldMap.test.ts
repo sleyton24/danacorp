@@ -280,6 +280,10 @@ describe('PATCH /api/units/:id — todo campo del fieldMap se persiste y vuelve 
   // entera.
   it('los campos editables que se guardan fuera del fieldMap también vuelven', async () => {
     const unitId = await crearUnidad('FM-JSON');
+    // Los vínculos se validan (correccionCarga.ts): las unidades tienen que existir.
+    await crearUnidad('B-1', { type: 'Bodega', estado: 'Libre Asignación' });
+    await crearUnidad('B-2', { type: 'Bodega', estado: 'Libre Asignación' });
+    await crearUnidad('E-9', { type: 'Estacionamiento', estado: 'Libre Asignación' });
     const planPagos = [
       { uid: 'uid-1', id: 'Promesa', date: '2026-03-01', amount: '150.00', status: 'Pagado', fechaPagoReal: '2026-03-02', observacion: '' },
       { uid: 'uid-2', id: 'Cuota 1', date: '2026-04-01', amount: '80.00', status: 'Pendiente', fechaPagoReal: '', observacion: 'nota' },

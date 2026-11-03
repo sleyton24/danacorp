@@ -276,6 +276,25 @@ export function departamentoPadre(
   return indice.get(claveVinculo(unit.type, unit.numero));
 }
 
+/** Números de bodega o de estacionamiento que el departamento tiene vinculados. */
+export function vinculadosDelTipo(
+  depto: RealEstateUnit,
+  tipo: 'Bodega' | 'Estacionamiento',
+): string[] {
+  return (tipo === 'Bodega' ? depto.bodegas : depto.estacionamientos) || [];
+}
+
+/**
+ * ¿La bodega/estacionamiento `unit` está vinculada a `depto`? Busca solo en el arreglo
+ * de su propio tipo, por el mismo motivo que `crearIndiceVinculos`: con una bodega "12"
+ * y un estacionamiento "12", buscar en ambos arreglos ataba la bodega al departamento
+ * que en realidad tenía el estacionamiento.
+ */
+export function estaVinculadaA(depto: RealEstateUnit, unit: RealEstateUnit): boolean {
+  if (depto.type !== 'Departamento' || unit.type === 'Departamento') return false;
+  return vinculadosDelTipo(depto, unit.type).includes(unit.numero);
+}
+
 /**
  * Estado comercial real de una unidad. Los departamentos usan su propio estado; las
  * bodegas y estacionamientos heredan el del departamento al que están vinculados, porque

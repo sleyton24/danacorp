@@ -1,6 +1,7 @@
 import React, { useState, useMemo } from 'react';
 import { useMediaQuery } from '../hooks/useMediaQuery';
 import { RealEstateUnit, User } from '../types';
+import { estaVinculadaA } from '../utils/analytics';
 import { Search, Edit2, Check, X, ArrowUp, ArrowDown, Filter, Compass, Layers, Bed, Bath, Car, Package, Home, LayoutGrid, Lock, Ruler, Tag, List, Link as LinkIcon, TrendingDown, AlertCircle, ChevronDown, ChevronUp } from 'lucide-react';
 import { formatUF } from '../utils/format';
 
@@ -55,10 +56,7 @@ export const PriceManager: React.FC<PriceManagerProps> = ({ units, onUpdateUnit,
     if (unit.type === 'Departamento') return unit.estado;
     
     // 2. Si es Estacionamiento o Bodega, buscamos si algún Departamento lo tiene asignado
-    const parent = units.find(u => 
-        u.type === 'Departamento' && 
-        (u.estacionamientos.includes(unit.numero) || u.bodegas.includes(unit.numero))
-    );
+    const parent = units.find(u => estaVinculadaA(u, unit));
     
     // 3. Si encontramos el departamento, heredamos su estado
     if (parent) return parent.estado;
@@ -84,10 +82,7 @@ export const PriceManager: React.FC<PriceManagerProps> = ({ units, onUpdateUnit,
   };
 
   const getUnitAsociados = (unit: RealEstateUnit) => {
-      const parentDepto = units.find(u => 
-        u.type === 'Departamento' && 
-        (u.estacionamientos.includes(unit.numero) || u.bodegas.includes(unit.numero))
-      );
+      const parentDepto = units.find(u => estaVinculadaA(u, unit));
 
       if (unit.type === 'Departamento') {
           return (

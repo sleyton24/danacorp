@@ -28,5 +28,17 @@ export default defineConfig(() => {
         'html2canvas': path.resolve(__dirname, 'src/__stubs__/html2canvas.ts'),
       },
     },
+    build: {
+      rollupOptions: {
+        output: {
+          // React cambia muy poco entre despliegues: en su propio chunk el navegador lo
+          // mantiene en caché y cada release solo baja el código de la app.
+          // Por ruta y no por nombre: { react: ['react','react-dom'] } no captura
+          // react-dom/client ni scheduler, que quedaban dentro del chunk de la app.
+          manualChunks: (id) =>
+            /[\\/]node_modules[\\/](react|react-dom|scheduler)[\\/]/.test(id) ? 'react' : undefined,
+        },
+      },
+    },
   };
 });

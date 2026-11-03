@@ -1,5 +1,6 @@
 import React, { useState, useRef, useEffect } from 'react';
 import { RealEstateUnit } from '../types';
+import { estaVinculadaA, vinculadosDelTipo } from '../utils/analytics';
 import { X, Plus, AlertCircle, Check, Search } from 'lucide-react';
 
 interface AssetTagInputProps {
@@ -42,10 +43,7 @@ export const AssetTagInput: React.FC<AssetTagInputProps> = ({
     if (selectedUnits.includes(u.numero)) return false;
 
     // Verificar si está asignado a CUALQUIER departamento del proyecto
-    const isAlreadyAssigned = allUnits.some(dept => 
-      dept.type === 'Departamento' && 
-      (dept.estacionamientos.includes(u.numero) || dept.bodegas.includes(u.numero))
-    );
+    const isAlreadyAssigned = allUnits.some(dept => estaVinculadaA(dept, u));
 
     return !isAlreadyAssigned && (u.estado === 'Disponible' || u.estado === 'Libre Asignación');
   });
@@ -89,9 +87,8 @@ export const AssetTagInput: React.FC<AssetTagInputProps> = ({
     }
 
     // Doble verificación de asignación antes de agregar
-    const isAlreadyAssigned = allUnits.some(dept => 
-        dept.type === 'Departamento' && 
-        (dept.estacionamientos.includes(numero) || dept.bodegas.includes(numero))
+    const isAlreadyAssigned = allUnits.some(dept =>
+        dept.type === 'Departamento' && vinculadosDelTipo(dept, type).includes(numero)
     );
 
     if (isAlreadyAssigned) {

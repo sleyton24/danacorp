@@ -304,3 +304,69 @@ export function calcularFlujoPeriodo(units: RealEstateUnit[], ventana: [Date, Da
     recaudado,
   };
 }
+
+// ── Proceso de venta: tiempos, desistimientos y descuentos ────────────────────
+
+export interface ProcesoVenta {
+  reservaAPromesaDias: number | null;  // promedio, deptos con ambas fechas
+  promesaAEscrituraDias: number | null;
+  reservasVigentes: number;
+  reservasVencidas: number;            // Reservado con reservaExpira ya pasada
+  clientes: number;
+  desistidos: number;
+  cerrados: number;
+  tasaDesistimiento: number | null;    // desistidos / (cerrados + desistidos), 0..100
+  unidadesConDescuento: number;        // vendidas bajo precio de lista
+  ufCedida: number;                    // Σ (lista − venta) en lo vendido
+  descuentoPromedioPct: number | null; // ufCedida / Σ lista de lo vendido, 0..100
+}
+
+const promedioDias = (pares: Array<[Date | null, Date | null]>): number | null => {
+  const dias = pares
+    .filter((p): p is [Date, Date] => p[0] !== null && p[1] !== null && p[1] >= p[0])
+    .map(([a, b]) => (b.getTime() - a.getTime()) / 86_400_000);
+  return dias.length ? Math.round(dias.reduce((s, d) => s + d, 0) / dias.length) : null;
+};
+
+/**
+ * `clients` debe venir ya filtrado al proyecto. El descuento se mide contra el precio de
+ * lista ORIGINAL (precioListaOriginal guarda la lista previa a un ajuste masivo) para que
+ * una rebaja general de la lista no se lea como descuento cero.
+ */
+export function calcularProcesoVenta(
+  units: RealEstateUnit[], clients: Array<{ estado: string }>, ahora: Date,
+): ProcesoVenta {
+  const deptos = units.filter(u => u.type === 'Departamento');
+  const vendidos = deptos.filter(u => esComprometido(u.estado));
+  const reservados = deptos.filter(u => u.estado === 'Reservado');
+
+  let ufCedida = 0, ufLista = 0, conDescuento = 0;
+  for (const u of vendidos) {
+    const lista = Number(u.precioListaOriginal ?? u.precioLista) || 0;
+    const venta = Number(u.precioVenta) || 0;
+    if (lista <= 0 || venta <= 0) continue;
+    ufLista += lista;
+    if (venta < lista) { ufCedida += lista - venta; conDescuento++; }
+  }
+
+  const desistidos = clients.filter(c => c.estado === 'Desistido').length;
+  const cerrados = clients.filter(c => c.estado === 'Cerrado').length;
+
+  return {
+    reservaAPromesaDias: promedioDias(vendidos.map(u => [parseFechaFlexible(u.fechaReserva), parseFechaFlexible(u.fechaPromesa)])),
+    promesaAEscrituraDias: promedioDias(deptos.filter(u => esEscriturado(u.estado))
+      .map(u => [parseFechaFlexible(u.fechaPromesa), parseFechaFlexible(u.fechaEscritura)])),
+    reservasVigentes: reservados.length,
+    reservasVencidas: reservados.filter(u => {
+      const exp = parseFechaFlexible(u.reservaExpira);
+      return exp !== null && exp < ahora;
+    }).length,
+    clientes: clients.length,
+    desistidos,
+    cerrados,
+    tasaDesistimiento: cerrados + desistidos > 0 ? Math.round((desistidos / (cerrados + desistidos)) * 1000) / 10 : null,
+    unidadesConDescuento: conDescuento,
+    ufCedida,
+    descuentoPromedioPct: ufLista > 0 ? Math.round((ufCedida / ufLista) * 1000) / 10 : null,
+  };
+}

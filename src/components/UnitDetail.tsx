@@ -17,6 +17,7 @@ import {
   Search, X, UserPlus, MoreVertical
 } from 'lucide-react';
 import { AssetTagInput } from './AssetTagInput';
+import { CorreccionCargaModal, type ParcheUnidad } from './CorreccionCargaModal';
 import {
   calcResumenUnidad, calcFormaPagoFija, componentePlugForma,
   descuentoDesdePrecio, redistribuirPctReales, PROMESA_PCT_MIN,
@@ -76,6 +77,8 @@ interface UnitDetailProps {
   saveRef?: React.MutableRefObject<(() => void) | null>;
   /** Proyecto terminado: solo consulta. El backend igual rechaza con 409. */
   proyectoTerminado?: boolean;
+  /** Aplica en el estado global las unidades que tocó una corrección de datos de carga. */
+  onUnidadesCorregidas?: (parches: ParcheUnidad[]) => void;
 }
 
 // Miles con punto, 2 decimales con coma (Ej: 4.565,00). Ver utils/format.ts:
@@ -248,7 +251,7 @@ const PercentInput = ({ value, onChange, disabled, className, max }: { value: nu
 export const UnitDetail: React.FC<UnitDetailProps> = ({
   unit, client, onBack, onUpdate, onPersistUnitSilently, allUnits = [], currentUser, onSelectClient,
   clients = [], users = [], onAssignClient, onUnassignClient, showToast,
-  onUnsavedChangesUpdate, saveRef, proyectoTerminado,
+  onUnsavedChangesUpdate, saveRef, proyectoTerminado, onUnidadesCorregidas,
 }) => {
   // Backfill de uid + orden cronológico una sola vez al montar (Bloque C).
   const [formData, setFormData] = useState<RealEstateUnit>(() => ({
@@ -341,6 +344,7 @@ export const UnitDetail: React.FC<UnitDetailProps> = ({
 
   // ── Modales descuento override / carga cotización ──────────────────────────
   const [showSaveOverrideModal, setShowSaveOverrideModal] = useState(false);
+  const [showCorreccionCarga, setShowCorreccionCarga] = useState(false);
   const [showLoadCotizacionModal, setShowLoadCotizacionModal] = useState(false);
   const [pendingCotizacion, setPendingCotizacion] = useState<PaymentPlan | null>(null);
 
@@ -581,10 +585,13 @@ export const UnitDetail: React.FC<UnitDetailProps> = ({
       const estacs = Array.isArray(u.estacionamientos)
         ? u.estacionamientos
         : (() => { try { return JSON.parse(u.estacionamientos as any || '[]'); } catch { return []; } })();
-      return bodegas.includes(unit.numero) || estacs.includes(unit.numero);
+      // Solo el arreglo del tipo de esta unidad: una bodega "12" no es el estacionamiento "12".
+      return (unit.type === 'Bodega' ? bodegas : estacs).includes(unit.numero);
     }) ?? null;
   }, [unit, allUnits]);
   const isAssociatedToParent = parentUnit !== null;
+  // Vínculos bloqueados en deptos Promesados/Escriturados (el servidor también lo rechaza).
+  const vinculosBloqueados = unit.type === 'Departamento' && ['Promesado', 'Escriturado'].includes(unit.estado);
 
   // ── Fix 2: Cambios pendientes ──────────────────────────────────────────────
   const hasUnsavedChanges = useMemo(() => {
@@ -1505,6 +1512,20 @@ export const UnitDetail: React.FC<UnitDetailProps> = ({
         </div>
       )}
 
+      {showCorreccionCarga && (
+        <CorreccionCargaModal
+          unit={unit}
+          allUnits={allUnits}
+          showToast={showToast}
+          onClose={() => setShowCorreccionCarga(false)}
+          onCorregido={(parches) => {
+            const propio = parches.find(p => p.id === unit.id);
+            if (propio) setFormData(prev => ({ ...prev, ...propio }));
+            onUnidadesCorregidas?.(parches);
+          }}
+        />
+      )}
+
       {/* Modal confirmar override descuento cliente */}
       {showSaveOverrideModal && (
         <div className="fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4">
@@ -1745,14 +1766,26 @@ export const UnitDetail: React.FC<UnitDetailProps> = ({
               </div>
 
               <div className="pt-6 border-t border-gray-100 grid grid-cols-1 md:grid-cols-2 gap-8">
-                    <AssetTagInput disabled={isReadOnly} label="Estacionamientos" type="Estacionamiento" allUnits={allUnits} selectedUnits={formData.estacionamientos} onChange={(val) => handleChange('estacionamientos', val)} />
-                    <AssetTagInput disabled={isReadOnly} label="Bodegas" type="Bodega" allUnits={allUnits} selectedUnits={formData.bodegas} onChange={(val) => handleChange('bodegas', val)} />
+                    <AssetTagInput disabled={isReadOnly || vinculosBloqueados} label="Estacionamientos" type="Estacionamiento" allUnits={allUnits} selectedUnits={formData.estacionamientos} onChange={(val) => handleChange('estacionamientos', val)} />
+                    <AssetTagInput disabled={isReadOnly || vinculosBloqueados} label="Bodegas" type="Bodega" allUnits={allUnits} selectedUnits={formData.bodegas} onChange={(val) => handleChange('bodegas', val)} />
               </div>
           </div>
 
           {/* Ficha Técnica */}
           <div className="bg-white rounded-2xl shadow-sm border border-gray-200 p-6">
-            <h3 className="text-xs font-bold text-gray-400 mb-6 flex items-center gap-2 uppercase tracking-widest"><Info className="w-4 h-4" /> Especificaciones Técnicas</h3>
+            <div className="mb-6 flex items-center justify-between gap-2">
+              <h3 className="text-xs font-bold text-gray-400 flex items-center gap-2 uppercase tracking-widest"><Info className="w-4 h-4" /> Especificaciones Técnicas</h3>
+              {currentUser.role === 'Admin' && !proyectoTerminado && (
+                <button
+                  onClick={() => setShowCorreccionCarga(true)}
+                  disabled={hasUnsavedChanges}
+                  title={hasUnsavedChanges ? 'Guarda o descarta los cambios pendientes antes de corregir' : 'Corregir datos mal cargados en la carga de modelos'}
+                  className="text-[10px] bg-white border border-gray-200 text-gray-600 font-bold px-3 py-1.5 rounded-lg flex items-center gap-2 hover:bg-gray-50 transition-all shadow-sm disabled:opacity-40 disabled:cursor-not-allowed"
+                >
+                  <Ruler className="w-3 h-3" /> CORREGIR DATOS DE CARGA
+                </button>
+              )}
+            </div>
             <div className="grid grid-cols-2 md:grid-cols-6 gap-6">
                 <div className="bg-gray-50 p-3 rounded-xl border border-gray-100">
                     <label className="text-[10px] text-gray-400 font-black block mb-1">SUPERFICIE</label>

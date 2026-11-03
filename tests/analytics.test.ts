@@ -5,6 +5,7 @@ import {
   parsearMonto, sumarPagado, sumarComprometido,
   parseFechaFlexible, bucketMes, enPeriodo,
   crearIndiceVinculos, estadoEfectivoUnidad, fechaHitoUnidad, departamentoPadre,
+  estaVinculadaA, vinculadosDelTipo,
   vendedorAtribuidoId,
 } from '../src/utils/analytics';
 import { RealEstateUnit, PaymentItem, Client } from '../src/types';
@@ -299,6 +300,20 @@ describe('estadoEfectivoUnidad', () => {
     expect(estadoEfectivoUnidad(estac12, idx)).toBe('Reservado');
     expect(departamentoPadre(bodega12, idx)?.id).toBe('dA');
     expect(departamentoPadre(estac12, idx)?.id).toBe('dB');
+  });
+
+  it('estaVinculadaA no confunde la bodega "12" con el estacionamiento "12"', () => {
+    // Caso real de carga de modelos: el depto tiene el estacionamiento 12 y existe una
+    // bodega 12 libre. Antes la bodega aparecía vinculada al depto.
+    const depto = unidad({ id: 'd', numero: '101', estacionamientos: ['12'] });
+    const bodega12 = unidad({ id: 'b12', numero: '12', type: 'Bodega' });
+    const estac12 = unidad({ id: 'e12', numero: '12', type: 'Estacionamiento' });
+
+    expect(estaVinculadaA(depto, estac12)).toBe(true);
+    expect(estaVinculadaA(depto, bodega12)).toBe(false);
+    expect(estaVinculadaA(estac12, bodega12)).toBe(false);
+    expect(vinculadosDelTipo(depto, 'Estacionamiento')).toEqual(['12']);
+    expect(vinculadosDelTipo(depto, 'Bodega')).toEqual([]);
   });
 
   it('un departamento usa su propio estado', () => {

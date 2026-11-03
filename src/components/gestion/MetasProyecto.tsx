@@ -4,9 +4,37 @@ import { ProjectConfig } from '../../types';
 import { formatUF } from '../../utils/format';
 import { calcularAvanceMeta, type EstadoMeta, type KpisGestion, type MetasProyecto as Metas } from '../../utils/gestionKpis';
 
+/** Carga las metas del proyecto. Lo usa la pantalla para que la exportación las incluya. */
+export function useMetasProyecto(projectId: string | null | undefined) {
+  const [metas, setMetas] = useState<Metas>({ metaUf: null, fechaObjetivoVenta: null });
+  const [cargando, setCargando] = useState(true);
+
+  useEffect(() => {
+    const token = localStorage.getItem('dw_token');
+    setMetas({ metaUf: null, fechaObjetivoVenta: null });
+    if (!token || !projectId) { setCargando(false); return; }
+    let vigente = true;
+    setCargando(true);
+    fetch(`/api/projects/${projectId}/config`, { headers: { Authorization: `Bearer ${token}` } })
+      .then(r => (r.ok ? r.json() : null))
+      .then((d: ProjectConfig | null) => {
+        if (!vigente) return;
+        setMetas({ metaUf: d?.metaUf ?? null, fechaObjetivoVenta: d?.fechaObjetivoVenta ?? null });
+      })
+      .catch(() => { /* sin metas: la tarjeta lo muestra como "sin meta" */ })
+      .finally(() => { if (vigente) setCargando(false); });
+    return () => { vigente = false; };
+  }, [projectId]);
+
+  return { metas, setMetas, cargando };
+}
+
 interface MetasProyectoProps {
   projectId: string;
   kpis: KpisGestion;
+  metas: Metas;
+  cargando: boolean;
+  onMetasGuardadas: (metas: Metas) => void;
   /** Proyecto terminado: las metas se ven pero no se editan (el backend respondería 409). */
   soloLectura?: boolean;
   showToast?: (message: string, type?: 'success' | 'error' | 'warning') => void;
@@ -25,29 +53,11 @@ const ESTADO: Record<EstadoMeta, { texto: string; clase: string }> = {
 };
 
 /** Metas del proyecto (meta UF + fecha objetivo) y el ritmo real contra el requerido. */
-export const MetasProyecto: React.FC<MetasProyectoProps> = ({ projectId, kpis, soloLectura, showToast }) => {
-  const [metas, setMetas] = useState<Metas>({ metaUf: null, fechaObjetivoVenta: null });
-  const [cargando, setCargando] = useState(true);
+export const MetasProyecto: React.FC<MetasProyectoProps> = ({ projectId, kpis, metas, cargando, onMetasGuardadas, soloLectura, showToast }) => {
   const [editando, setEditando] = useState(false);
   const [borradorUf, setBorradorUf] = useState('');
   const [borradorFecha, setBorradorFecha] = useState('');
   const [guardando, setGuardando] = useState(false);
-
-  useEffect(() => {
-    const token = localStorage.getItem('dw_token');
-    if (!token) { setCargando(false); return; }
-    let vigente = true;
-    setCargando(true);
-    fetch(`/api/projects/${projectId}/config`, { headers: { Authorization: `Bearer ${token}` } })
-      .then(r => (r.ok ? r.json() : null))
-      .then((d: ProjectConfig | null) => {
-        if (!vigente) return;
-        setMetas({ metaUf: d?.metaUf ?? null, fechaObjetivoVenta: d?.fechaObjetivoVenta ?? null });
-      })
-      .catch(() => { /* sin metas: la tarjeta lo muestra como "sin meta" */ })
-      .finally(() => { if (vigente) setCargando(false); });
-    return () => { vigente = false; };
-  }, [projectId]);
 
   const avance = useMemo(() => calcularAvanceMeta(kpis, metas, new Date()), [kpis, metas]);
   const c = kpis.comercial;
@@ -72,7 +82,7 @@ export const MetasProyecto: React.FC<MetasProyectoProps> = ({ projectId, kpis, s
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) { showToast?.(data.error || 'No se pudieron guardar las metas', 'error'); return; }
-      setMetas(body);
+      onMetasGuardadas(body);
       setEditando(false);
       showToast?.('Metas guardadas', 'success');
     } catch {

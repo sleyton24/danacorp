@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { calcularKpisGestion, cuotasVencidas, ultimosMeses, calcularAvanceMeta, calcularFlujoPeriodo } from '../src/utils/gestionKpis';
+import { calcularKpisGestion, cuotasVencidas, ultimosMeses, calcularAvanceMeta, calcularFlujoPeriodo, calcularProcesoVenta } from '../src/utils/gestionKpis';
 import { RealEstateUnit, PaymentItem } from '../src/types';
 
 const unidad = (over: Partial<RealEstateUnit> = {}): RealEstateUnit => ({
@@ -174,5 +174,52 @@ describe('calcularFlujoPeriodo', () => {
   it('recaudado usa la fecha de pago real si existe, si no la programada', () => {
     expect(calcularFlujoPeriodo(units, septiembre).recaudado).toBe(50);
     expect(calcularFlujoPeriodo(units, octubre).recaudado).toBe(100);
+  });
+});
+
+describe('calcularProcesoVenta', () => {
+  const units = [
+    unidad({ id: 'a', estado: 'Escriturado', precioLista: 1000, precioVenta: 900,
+      fechaReserva: '2026-01-01', fechaPromesa: '2026-01-11', fechaEscritura: '2026-03-12' }),
+    unidad({ id: 'b', estado: 'Promesado', precioLista: 1000, precioListaOriginal: 1200, precioVenta: 1100,
+      fechaReserva: '2026-05-01', fechaPromesa: '2026-05-31' }),
+    unidad({ id: 'c', estado: 'Promesado', precioLista: 1000, precioVenta: 1000 }),
+    unidad({ id: 'd', estado: 'Reservado', reservaExpira: '2026-10-01T12:00:00.000Z' }),
+    unidad({ id: 'e', estado: 'Reservado', reservaExpira: '2026-12-01T12:00:00.000Z' }),
+  ];
+  const clientes = [{ estado: 'Cerrado' }, { estado: 'Cerrado' }, { estado: 'Cerrado' }, { estado: 'Desistido' }, { estado: 'Activo' }];
+  const p = calcularProcesoVenta(units, clientes, AHORA);
+
+  it('tiempos promedio entre hitos', () => {
+    expect(p.reservaAPromesaDias).toBe(20); // (10 + 30) / 2
+    expect(p.promesaAEscrituraDias).toBe(60);
+  });
+
+  it('reservas vencidas según reservaExpira', () => {
+    expect(p.reservasVigentes).toBe(2);
+    expect(p.reservasVencidas).toBe(1);
+  });
+
+  it('tasa de desistimiento sobre cerrados + desistidos', () => {
+    expect(p.desistidos).toBe(1);
+    expect(p.tasaDesistimiento).toBe(25);
+  });
+
+  it('descuento contra la lista original, solo en lo vendido', () => {
+    expect(p.unidadesConDescuento).toBe(2);
+    expect(p.ufCedida).toBe(100 + 100);
+    expect(p.descuentoPromedioPct).toBeCloseTo((200 / 3200) * 100, 1);
+  });
+});
+
+describe('filasReporte (exportación)', () => {
+  it('incluye todas las secciones y no deja valores vacíos', async () => {
+    const { filasReporte } = await import('../src/utils/exportarGestion');
+    const us = [unidad({ id: 'x', estado: 'Promesado', fechaPromesa: '2026-09-01', superficie: 50 })];
+    const k = calcularKpisGestion(us, AHORA);
+    const metas = { metaUf: 5000, fechaObjetivoVenta: '2027-06-30' };
+    const filas = filasReporte(k, calcularProcesoVenta(us, [], AHORA), metas, calcularAvanceMeta(k, metas, AHORA));
+    expect(new Set(filas.map(f => f.seccion))).toEqual(new Set(['Avance comercial', 'Metas', 'Ingresos y cobranza', 'Escrituración', 'Proceso de venta']));
+    expect(filas.every(f => f.valor.trim() !== '' && !/NaN|undefined|null/.test(f.valor))).toBe(true);
   });
 });

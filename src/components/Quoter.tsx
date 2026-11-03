@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import { RealEstateUnit, Client, User, Project, ClientDocument, DiscountConfig, ProjectConfig } from '../types';
+import { estaVinculadaA } from '../utils/analytics';
 import { calcValorTotal, calcBonificacion, calcFormaPagoFija, PROMESA_PCT_MIN } from '../utils/pricingUtils';
 import { formatUF as formatUFShared, formatCLP as formatCLPShared, formatPct as formatPctShared } from '../utils/format';
 import {
@@ -739,11 +740,11 @@ export const Quoter: React.FC<QuoterProps> = ({
         u.estado === 'Disponible' || u.estado === 'Libre Asignación';
       const results: RealEstateUnit[] = [];
       deptUnit.bodegas.forEach(num => {
-        const found = units.find(u => u.numero === num && available(u));
+        const found = units.find(u => u.type === 'Bodega' && u.numero === num && available(u));
         if (found && !detachedAccessories.includes(found.id)) results.push(found);
       });
       deptUnit.estacionamientos.forEach(num => {
-        const found = units.find(u => u.numero === num && available(u));
+        const found = units.find(u => u.type === 'Estacionamiento' && u.numero === num && available(u));
         if (found && !detachedAccessories.includes(found.id)) results.push(found);
       });
       return results;
@@ -773,10 +774,7 @@ export const Quoter: React.FC<QuoterProps> = ({
     setDetachedAccessories(prev => prev.filter(id => id !== accessoryId));
     const acc = units.find(u => u.id === accessoryId);
     if (!acc) return;
-    const parentDept = selectedUnits.find(
-      u => u.type === 'Departamento' &&
-           (u.bodegas.includes(acc.numero) || u.estacionamientos.includes(acc.numero)),
-    );
+    const parentDept = selectedUnits.find(u => estaVinculadaA(u, acc));
     if (parentDept) {
       setSelectedUnits(prev => [...prev, { ...acc, isAutoLoaded: true, parentDeptId: parentDept.id } as QuoteItem]);
     }
