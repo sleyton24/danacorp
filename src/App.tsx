@@ -164,6 +164,17 @@ const App: React.FC = () => {
   const [pendingNavigation, setPendingNavigation] = useState<string | null>(null);
   const [activeDraftId, setActiveDraftId] = useState<string | null>(null);
   const [pendingOpenDraftId, setPendingOpenDraftId] = useState<string | null>(null);
+  /**
+   * Punto 8: antes la guardia dependía solo de activeDraftId, es decir de que el borrador
+   * ya existiera en la BD. Si el autoguardado todavía no había corrido, salir del cotizador
+   * no preguntaba nada y lo tipeado se perdía en silencio. Ahora el Cotizador avisa si hay
+   * datos sin guardar y esa señal, por sí sola, basta para preguntar.
+   */
+  const [quoterDirty, setQuoterDirty] = useState(false);
+  // Contador que el Cotizador observa para cancelar un autoguardado pendiente: sin esto, un
+  // "Descartar" podría ser seguido del flush de desmontaje y recrear lo recién descartado.
+  const [discardToken, setDiscardToken] = useState(0);
+  const hayCotizacionEnCurso = activeDraftId !== null || quoterDirty;
 
   // ── UnitDetail unsaved-changes guard ──────────────────────────────────────
   const [unitDetailHasChanges, setUnitDetailHasChanges] = useState(false);
@@ -203,7 +214,7 @@ const App: React.FC = () => {
   const handleChangeView = (newView: typeof currentView) => {
     // Cualquier navegación deliberada cierra la puerta a la vista de aterrizaje.
     vistaDefinidaRef.current = true;
-    if (currentView === 'quoter' && newView !== 'quoter' && activeDraftId) {
+    if (currentView === 'quoter' && newView !== 'quoter' && hayCotizacionEnCurso) {
       setPendingNavigation(newView);
       return;
     }
@@ -218,12 +229,39 @@ const App: React.FC = () => {
     setActiveDraftId(draftId);
   };
 
+  /**
+   * Punto 8: cerrar o recargar la pestaña también es una salida. El navegador muestra su
+   * propio diálogo genérico (no se puede personalizar el texto) y respeta lo que elija el
+   * usuario. El borrador igual se intenta persistir con el flush de Quoter.tsx.
+   */
+  useEffect(() => {
+    if (currentView !== 'quoter' || !hayCotizacionEnCurso) return;
+    const onBeforeUnload = (e: BeforeUnloadEvent) => { e.preventDefault(); e.returnValue = ''; };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, [currentView, hayCotizacionEnCurso]);
+
+  /** Descartar: borra el borrador si existe y corta cualquier autoguardado en vuelo. */
+  const descartarCotizacionEnCurso = async () => {
+    if (activeDraftId) {
+      const token = localStorage.getItem('dw_token');
+      if (token) {
+        await fetch(`/api/quotation-drafts/${activeDraftId}`, {
+          method: 'DELETE', headers: { Authorization: `Bearer ${token}` },
+        }).catch(() => {});
+      }
+      setActiveDraftId(null);
+    }
+    setDiscardToken(t => t + 1);
+    setQuoterDirty(false);
+  };
+
   // ── Fix 1: Cambio de proyecto con guardia de datos ────────────────────────
   const [pendingProjectId, setPendingProjectId] = useState<string | null>(null);
 
   const handleSelectProject = (newId: string) => {
     if (newId === currentProjectId) return;
-    if (currentView === 'quoter' && activeDraftId) {
+    if (currentView === 'quoter' && hayCotizacionEnCurso) {
       setPendingProjectId(newId);
       return;
     }
@@ -843,7 +881,11 @@ const App: React.FC = () => {
           <div className="bg-white rounded-2xl shadow-2xl w-full max-w-md p-8 space-y-6">
             <div>
               <h3 className="text-xl font-black text-gray-900 mb-2">¿Qué hacemos con esta cotización?</h3>
-              <p className="text-gray-500 text-sm">Hay una cotización en progreso guardada como borrador.</p>
+              <p className="text-gray-500 text-sm">
+                {activeDraftId
+                  ? 'Hay una cotización en progreso guardada como borrador.'
+                  : 'Hay una cotización en progreso con datos sin guardar.'}
+              </p>
             </div>
             <div className="space-y-3">
               <button
@@ -854,15 +896,7 @@ const App: React.FC = () => {
               </button>
               <button
                 onClick={async () => {
-                  if (activeDraftId) {
-                    const token = localStorage.getItem('dw_token');
-                    if (token) {
-                      await fetch(`/api/quotation-drafts/${activeDraftId}`, {
-                        method: 'DELETE', headers: { Authorization: `Bearer ${token}` },
-                      }).catch(() => {});
-                    }
-                    setActiveDraftId(null);
-                  }
+                  await descartarCotizacionEnCurso();
                   setCurrentView(pendingNavigation as typeof currentView);
                   setPendingNavigation(null);
                 }}
@@ -923,7 +957,11 @@ const App: React.FC = () => {
           <div className="bg-white rounded-2xl shadow-2xl w-full max-w-md p-8 space-y-6">
             <div>
               <h3 className="text-xl font-black text-gray-900 mb-2">¿Cambiar de proyecto?</h3>
-              <p className="text-gray-500 text-sm">Hay una cotización en progreso guardada como borrador.</p>
+              <p className="text-gray-500 text-sm">
+                {activeDraftId
+                  ? 'Hay una cotización en progreso guardada como borrador.'
+                  : 'Hay una cotización en progreso con datos sin guardar.'}
+              </p>
             </div>
             <div className="space-y-3">
               <button
@@ -939,15 +977,7 @@ const App: React.FC = () => {
               </button>
               <button
                 onClick={async () => {
-                  if (activeDraftId) {
-                    const token = localStorage.getItem('dw_token');
-                    if (token) {
-                      await fetch(`/api/quotation-drafts/${activeDraftId}`, {
-                        method: 'DELETE', headers: { Authorization: `Bearer ${token}` },
-                      }).catch(() => {});
-                    }
-                    setActiveDraftId(null);
-                  }
+                  await descartarCotizacionEnCurso();
                   setCurrentProjectId(pendingProjectId);
                   setCurrentView('summary');
                   setSelectedUnit(null);
@@ -1172,6 +1202,8 @@ const App: React.FC = () => {
                   currentProjectId={currentProjectId}
                   currentUser={currentUser}
                   onDraftStateChange={handleDraftStateChange}
+                  onDirtyStateChange={setQuoterDirty}
+                  discardToken={discardToken}
                   openDraftId={pendingOpenDraftId}
                   onDraftOpened={() => setPendingOpenDraftId(null)}
                   onSaveProspect={(c, msg, _doc) => {

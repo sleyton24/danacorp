@@ -3,6 +3,7 @@ import { RealEstateUnit, Client, User, Project, ClientDocument, DiscountConfig, 
 import { estaVinculadaA } from '../utils/analytics';
 import { calcValorTotal, calcBonificacion, calcFormaPagoFija, PROMESA_PCT_MIN } from '../utils/pricingUtils';
 import { formatUF as formatUFShared, formatCLP as formatCLPShared, formatPct as formatPctShared } from '../utils/format';
+import { formatRut } from '../utils/rut';
 import {
   Search, Trash2, CheckCircle, FileText, Calendar,
   Building, Car, Package, Calculator, Save, AlertTriangle,
@@ -55,6 +56,10 @@ interface QuoterProps {
   onSaveProspect: (client: Client, quoteDetails: string, document?: ClientDocument) => void;
   currentUser: User;
   onDraftStateChange?: (draftId: string | null) => void;
+  /** Punto 8: avisa si hay una cotización en curso con datos sin guardar. */
+  onDirtyStateChange?: (dirty: boolean) => void;
+  /** Punto 8: al incrementarse, cancela cualquier autoguardado pendiente (descarte). */
+  discardToken?: number;
   openDraftId?: string | null;
   onDraftOpened?: () => void;
   /** Proyecto terminado: solo consulta. El backend igual rechaza con 409. */
@@ -82,14 +87,21 @@ const unitCaracteristicas = (u: RealEstateUnit): string => {
 const unitNumeroLabel = (u: RealEstateUnit): string =>
   `N°${u.numero}${(u.type !== 'Departamento' && typeof u.piso === 'number' && u.piso < 0) ? ' (Subterráneo)' : ''}`;
 
+// Punto 5: el correo es obligatorio en el cotizador (la cotización se despacha por mail).
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const emailValido = (v?: string): boolean => EMAIL_RE.test((v || '').trim());
+
 const generateId = () =>
   typeof crypto !== 'undefined' && crypto.randomUUID
     ? crypto.randomUUID()
     : Date.now().toString(36) + Math.random().toString(36).substring(2);
 
+// Punto 6: estos valores son solo el fallback mientras carga la config del proyecto
+// (o si GET /api/projects/:id/config devuelve 404 por falta de fila). Tienen que ser los
+// MISMOS defaults canónicos del backend — ahí supervisorMaxPct es 8, no 7.
 const DEFAULT_DISCOUNT_CONFIG: DiscountConfig = {
   jefeMaxPct: 3,
-  supervisorMaxPct: 7,
+  supervisorMaxPct: 8,
   bonoPiePct: 10,
   vigenciaCotizacionDias: 7,
 };
@@ -218,6 +230,8 @@ export const Quoter: React.FC<QuoterProps> = ({
   onSaveProspect,
   currentUser,
   onDraftStateChange,
+  onDirtyStateChange,
+  discardToken,
   openDraftId,
   onDraftOpened,
   proyectoTerminado,
@@ -344,11 +358,18 @@ export const Quoter: React.FC<QuoterProps> = ({
     setPromesaPct(v);
   };
   const nCuotas = pieCuotasDropdown === 'Otro' ? pieCuotasManual : pieCuotasDropdown;
-  const effectiveDiscountConfig: DiscountConfig = {
-    ...DEFAULT_DISCOUNT_CONFIG,
-    ...(projectConfig.discountConfig || {}),
-    bonoPiePct: projectConfig.bonoPiePct ?? DEFAULT_DISCOUNT_CONFIG.bonoPiePct,
-  };
+  // Punto 6: el spread crudo dejaba pasar null/undefined de la config del proyecto y
+  // pisaba el default con un valor vacío. Solo se toman las claves con valor real.
+  const effectiveDiscountConfig: DiscountConfig = (() => {
+    const cfg: DiscountConfig = { ...DEFAULT_DISCOUNT_CONFIG };
+    const desde = (projectConfig.discountConfig || {}) as Partial<Record<keyof DiscountConfig, unknown>>;
+    (Object.keys(desde) as Array<keyof DiscountConfig>).forEach(k => {
+      const v = Number(desde[k]);
+      if (desde[k] != null && Number.isFinite(v)) cfg[k] = v;
+    });
+    if (projectConfig.bonoPiePct != null) cfg.bonoPiePct = projectConfig.bonoPiePct;
+    return cfg;
+  })();
 
   // ── BUG 2: Fetch UF (include token if available) ─────────────────────────
   useEffect(() => {
@@ -516,8 +537,28 @@ export const Quoter: React.FC<QuoterProps> = ({
     setShowInlineDropdown(false);
   };
 
+  // ── C1: Load drafts list (Fix 2: filtrado por proyecto activo) ───────────
+  const loadDraftsList = useCallback(async () => {
+    const token = localStorage.getItem('dw_token');
+    if (!token || !currentProjectId) return;
+    try {
+      const res = await fetch(`/api/quotation-drafts?projectId=${currentProjectId}`, { headers: { Authorization: `Bearer ${token}` } });
+      if (res.ok) setDrafts(await res.json() as DraftSummary[]);
+    } catch { /* silencioso */ }
+  }, [currentProjectId]);
+
   // ── C1: Auto-save draft (BUG 3 fix: .trim()) ────────────────────────────
   const autoSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  /**
+   * Punto 1: el cleanup de abajo solo limpiaba el timer, así que salir del cotizador
+   * antes de que venciera el debounce perdía el borrador entero — sin fila en la lista y
+   * con draftId en null, que es además lo que apaga el popup de guardar/descartar de
+   * App.tsx. Estos refs permiten hacer flush del guardado pendiente al desmontar.
+   */
+  const autoSavePendingRef = useRef(false);
+  const buildPayloadRef = useRef<() => unknown>(() => ({}));
+  const puedeGuardarRef = useRef(false);
+  const draftIdRef = useRef<string | null>(null);
 
   const buildPayload = useCallback(() => ({
     id: draftId || undefined,
@@ -569,11 +610,14 @@ export const Quoter: React.FC<QuoterProps> = ({
         if (!draftId) {
           setDraftId(saved.id);
           onDraftStateChange?.(saved.id);
+          // Punto 1: sin esto el borrador recién creado no entra en `drafts` hasta la
+          // próxima recarga, así que el contador del botón "Borradores" queda atrasado.
+          void loadDraftsList();
         }
       }
     } catch { /* silencioso */ }
     finally { setIsSavingDraft(false); }
-  }, [currentProjectId, selectedClient, draftId, onDraftStateChange, buildPayload]);
+  }, [currentProjectId, selectedClient, draftId, onDraftStateChange, buildPayload, isReadOnly, loadDraftsList]);
 
   const triggerAutoSave = useCallback(() => {
     // BUG 3 fix: use .trim() so empty strings don't satisfy the guard
@@ -581,29 +625,76 @@ export const Quoter: React.FC<QuoterProps> = ({
         (!selectedClient.nombre?.trim() && !selectedClient.rut?.trim())) return;
 
     if (autoSaveTimerRef.current) clearTimeout(autoSaveTimerRef.current);
-    autoSaveTimerRef.current = setTimeout(() => { saveImmediately(); }, 1500);
+    autoSavePendingRef.current = true;
+    // 1500 ms dejaba una ventana demasiado ancha para perder el borrador al navegar.
+    autoSaveTimerRef.current = setTimeout(() => {
+      autoSavePendingRef.current = false;
+      void saveImmediately();
+    }, 600);
   }, [currentProjectId, selectedClient, saveImmediately]);
 
+  // Punto 1: faltaban en las deps los campos del paso 3 (forma de pago) y los accesorios
+  // desacoplados, así que editarlos no gatillaba ningún guardado.
   useEffect(() => { triggerAutoSave(); }, [
-    selectedClient, selectedUnits, mortgageInputs,
+    selectedClient, selectedUnits, mortgageInputs, detachedAccessories,
     includePaymentPlan, includeMortgageSimulation,
     adjustDrafts, reservaCLP, pieCuotasDropdown, pieCuotasManual,
-    bonoPieUnits, bonoPct, comentarioVendedor,
+    bonoPieUnits, bonoPct, mortgageFinPct, comentarioVendedor,
+    promesaPct, cuotasPct, escrituraPct, creditoPct, nCuotasNew,
   ]);
 
-  useEffect(() => {
-    return () => { if (autoSaveTimerRef.current) clearTimeout(autoSaveTimerRef.current); };
-  }, []);
+  /**
+   * Punto 8: hay cotización en curso en cuanto el usuario escribió algo del cotizante o
+   * eligió una unidad, exista o no borrador en la BD. Se apaga al finalizar (isFinalized)
+   * y en modo solo lectura, donde no hay nada que perder.
+   */
+  const hayDatosSinGuardar = !isReadOnly && !isFinalized && (
+    !!selectedClient.nombre?.trim() ||
+    !!selectedClient.rut?.trim() ||
+    !!selectedClient.email?.trim() ||
+    selectedUnits.length > 0
+  );
+  useEffect(() => { onDirtyStateChange?.(hayDatosSinGuardar); }, [hayDatosSinGuardar, onDirtyStateChange]);
+  // Al desmontar, la cotización deja de estar "en curso": si no se limpia, la guardia de
+  // App.tsx seguiría preguntando desde otras vistas.
+  useEffect(() => () => { onDirtyStateChange?.(false); }, [onDirtyStateChange]);
 
-  // ── C1: Load drafts list (Fix 2: filtrado por proyecto activo) ───────────
-  const loadDraftsList = useCallback(async () => {
-    const token = localStorage.getItem('dw_token');
-    if (!token || !currentProjectId) return;
-    try {
-      const res = await fetch(`/api/quotation-drafts?projectId=${currentProjectId}`, { headers: { Authorization: `Bearer ${token}` } });
-      if (res.ok) setDrafts(await res.json() as DraftSummary[]);
-    } catch { /* silencioso */ }
-  }, [currentProjectId]);
+  // Descarte desde App.tsx: corta el autoguardado en vuelo para que el flush de desmontaje
+  // no recree el borrador que el usuario acaba de descartar.
+  const primerDiscardRef = useRef(true);
+  useEffect(() => {
+    if (primerDiscardRef.current) { primerDiscardRef.current = false; return; }
+    if (autoSaveTimerRef.current) { clearTimeout(autoSaveTimerRef.current); autoSaveTimerRef.current = null; }
+    autoSavePendingRef.current = false;
+    setDraftId(null);
+  }, [discardToken]);
+
+  // Espejo en refs de lo que necesita el flush de desmontaje (el cleanup corre con el
+  // closure del primer render, así que no puede leer el estado directamente).
+  useEffect(() => {
+    buildPayloadRef.current = buildPayload;
+    draftIdRef.current = draftId;
+    puedeGuardarRef.current = !isReadOnly && !!currentProjectId &&
+      !!(selectedClient.nombre?.trim() || selectedClient.rut?.trim());
+  });
+
+  useEffect(() => {
+    return () => {
+      if (autoSaveTimerRef.current) clearTimeout(autoSaveTimerRef.current);
+      // Solo se flushea el borrador que nunca llegó a crearse. Si ya existe (draftId no
+      // nulo) no se reenvía: el usuario pudo haberlo descartado desde el popup de
+      // App.tsx y un POST tardío lo resucitaría con el mismo id.
+      if (!autoSavePendingRef.current || draftIdRef.current || !puedeGuardarRef.current) return;
+      const token = localStorage.getItem('dw_token');
+      if (!token) return;
+      void fetch('/api/quotation-drafts', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify(buildPayloadRef.current()),
+        keepalive: true,
+      }).catch(() => { /* silencioso */ });
+    };
+  }, []);
 
   useEffect(() => { loadDraftsList(); }, [loadDraftsList]);
 
@@ -1365,7 +1456,9 @@ export const Quoter: React.FC<QuoterProps> = ({
     doc.text(currentUser.name, mg, y); y += 4;
     doc.setFont('helvetica', 'normal'); doc.setFontSize(7.5); doc.setTextColor(80, 80, 80);
     doc.text(currentUser.company || currentProject.nombre, mg, y); y += 3.5;
-    if (currentUser.email) { doc.text(currentUser.email, mg, y); }
+    // Punto 9: correo y teléfono del ejecutivo, tomados de su perfil (Admin · Perfiles).
+    if (currentUser.email) { doc.text(currentUser.email, mg, y); y += 3.5; }
+    if (currentUser.telefono) { doc.text(currentUser.telefono, mg, y); }
 
     // Numeración de páginas
     const pageCount = doc.getNumberOfPages();
@@ -1475,6 +1568,7 @@ export const Quoter: React.FC<QuoterProps> = ({
       clearTimeout(autoSaveTimerRef.current);
       autoSaveTimerRef.current = null;
     }
+    autoSavePendingRef.current = false;
     if (!draftId && currentProjectId &&
         (selectedClient.nombre?.trim() || selectedClient.rut?.trim())) {
       await saveImmediately();
@@ -1519,6 +1613,13 @@ export const Quoter: React.FC<QuoterProps> = ({
 
     if (!selectedClient.nombre?.trim() || !selectedClient.rut?.trim()) {
       alert('Faltan datos obligatorios del cliente (nombre y RUT).');
+      return;
+    }
+    // Punto 5: también se valida acá, no solo en el paso 1 — un borrador antiguo puede
+    // haberse guardado sin correo y se retoma directo en el paso 3.
+    if (!emailValido(selectedClient.email)) {
+      alert('El correo del cotizante es obligatorio y debe tener un formato válido.');
+      setStep(1);
       return;
     }
     const hasPending = (Object.values(discountRequests) as DiscountRequest[]).some(r => r.estado === 'Pendiente' || r.estado === 'AprobadoJefe');
@@ -1901,17 +2002,28 @@ export const Quoter: React.FC<QuoterProps> = ({
                         setInlineTerm(e.target.value);
                         setShowInlineDropdown(e.target.value.trim().length >= 2);
                       }}
+                      onBlur={e => {
+                        // Punto 2: se acepta "123456789" y se normaliza al salir del campo.
+                        const fmt = formatRut(e.target.value);
+                        if (fmt !== e.target.value) handleClientChange('rut', fmt);
+                      }}
                       placeholder="12.345.678-9"
                       className="w-full pl-10 p-3 border border-gray-200 rounded-xl outline-none focus:ring-2 focus:ring-blue-100 font-mono" />
                   </div>
                 </div>
                 <div>
-                  <label className="text-[10px] font-black text-gray-400 uppercase mb-1.5 block tracking-widest">Email</label>
+                  <label className="text-[10px] font-black text-gray-400 uppercase mb-1.5 block tracking-widest">
+                    Email *
+                    {selectedClient.email?.trim() && !emailValido(selectedClient.email) && (
+                      <span className="text-red-500 ml-1 normal-case tracking-normal">formato inválido</span>
+                    )}
+                  </label>
                   <div className="relative">
                     <RefreshCw className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-gray-300" />
-                    <input type="email" value={selectedClient.email || ''}
+                    <input type="email" required value={selectedClient.email || ''}
                       onChange={e => handleClientChange('email', e.target.value)}
-                      className="w-full pl-10 p-3 border border-gray-200 rounded-xl outline-none focus:ring-2 focus:ring-blue-100" />
+                      onBlur={e => handleClientChange('email', e.target.value.trim())}
+                      className={`w-full pl-10 p-3 border rounded-xl outline-none focus:ring-2 focus:ring-blue-100 ${selectedClient.email?.trim() && !emailValido(selectedClient.email) ? 'border-red-300' : 'border-gray-200'}`} />
                   </div>
                 </div>
                 <div>
@@ -1985,6 +2097,10 @@ export const Quoter: React.FC<QuoterProps> = ({
                       <label className="text-[10px] font-black text-gray-400 uppercase mb-1.5 block">RUT Representante</label>
                       <input type="text" value={selectedClient.representanteRut || ''}
                         onChange={e => handleClientChange('representanteRut', e.target.value)}
+                        onBlur={e => {
+                          const fmt = formatRut(e.target.value);
+                          if (fmt !== e.target.value) handleClientChange('representanteRut', fmt);
+                        }}
                         className="w-full p-3 border border-gray-200 rounded-xl outline-none focus:ring-2 focus:ring-blue-100 font-mono" />
                     </div>
                   </div>
@@ -2018,7 +2134,7 @@ export const Quoter: React.FC<QuoterProps> = ({
 
           <div className="flex justify-stretch sm:justify-end pt-8 border-t border-gray-100">
             <button
-              disabled={!selectedClient.nombre?.trim() || !selectedClient.rut?.trim()}
+              disabled={!selectedClient.nombre?.trim() || !selectedClient.rut?.trim() || !emailValido(selectedClient.email)}
               onClick={async () => { await saveImmediately(); setStep(2); }}
               className="w-full sm:w-auto min-h-[48px] px-8 sm:px-12 py-4 bg-blue-600 text-white font-black rounded-2xl disabled:opacity-50 hover:bg-blue-700 transition-all shadow-xl active:scale-95 uppercase tracking-widest text-xs">
               Continuar a Selección de Unidades
@@ -2750,6 +2866,7 @@ export const Quoter: React.FC<QuoterProps> = ({
                   <div className="font-bold text-gray-800">{currentUser.name}</div>
                   <div className="text-gray-500">{currentUser.company || currentProject?.nombre}</div>
                   {currentUser.email && <div className="text-gray-400">{currentUser.email}</div>}
+                  {currentUser.telefono && <div className="text-gray-400">{currentUser.telefono}</div>}
                 </div>
                 <div className="text-gray-400">Generado por DanaWorks</div>
               </div>
