@@ -48,21 +48,23 @@ export const ProfileAdministration: React.FC<ProfileAdministrationProps> = ({
       name: string, 
       email: string, 
       company: string, 
+      telefono: string,
       role: 'Admin' | 'Supervisor' | 'Ventas' | 'Lectura' | 'JefeSala',
       assignedProjectIds: string[]
   }>({
-    name: '', email: '', company: '', role: 'Ventas', assignedProjectIds: []
+    name: '', email: '', company: '', telefono: '', role: 'Ventas', assignedProjectIds: []
   });
 
   // Reset form when opening modal
   useEffect(() => {
     if (!editingUser) {
-        setFormData({ name: '', email: '', company: '', role: 'Ventas', assignedProjectIds: [] });
+        setFormData({ name: '', email: '', company: '', telefono: '', role: 'Ventas', assignedProjectIds: [] });
     } else {
         setFormData({
             name: editingUser.name,
             email: editingUser.email,
             company: editingUser.company || '',
+            telefono: editingUser.telefono || '',
             role: editingUser.role,
             assignedProjectIds: editingUser.assignedProjectIds || []
         });
@@ -98,18 +100,38 @@ export const ProfileAdministration: React.FC<ProfileAdministrationProps> = ({
     e.preventDefault();
 
     if (editingUser) {
-      // Edición fuera de alcance del backend (no existe PATCH /api/users/:id): solo estado local.
-      onUpdateUser({
-        ...editingUser,
-        name: formData.name,
-        email: formData.email,
-        company: formData.company,
-        role: formData.role,
-        assignedProjectIds: formData.assignedProjectIds,
-      });
-      showToast?.('✓ Usuario actualizado');
-      setIsModalOpen(false);
-      setEditingUser(null);
+      // Punto 9: la edición ahora SÍ persiste (PATCH /api/users/:id). Antes era solo estado
+      // local y se perdía al recargar. El usuario que se propaga es el que devuelve el
+      // servidor, no uno armado en el cliente.
+      setSubmitting(true);
+      try {
+        const token = localStorage.getItem('dw_token');
+        const res = await fetch(`/api/users/${editingUser.id}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+          body: JSON.stringify({
+            name: formData.name,
+            email: formData.email,
+            company: formData.company,
+            telefono: formData.telefono,
+            role: formData.role,
+            assignedProjectIds: formData.assignedProjectIds,
+          }),
+        });
+        const body = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          showToast?.((body as { error?: string }).error || 'No se pudo actualizar el usuario', 'error');
+          return;
+        }
+        onUpdateUser((body as { user: User }).user);
+        showToast?.('✓ Usuario actualizado');
+        setIsModalOpen(false);
+        setEditingUser(null);
+      } catch {
+        showToast?.('Error de conexión al actualizar el usuario', 'error');
+      } finally {
+        setSubmitting(false);
+      }
       return;
     }
 
@@ -124,6 +146,7 @@ export const ProfileAdministration: React.FC<ProfileAdministrationProps> = ({
           name: formData.name,
           email: formData.email,
           company: formData.company,
+          telefono: formData.telefono,
           role: formData.role,
           assignedProjectIds: formData.assignedProjectIds,
         }),
@@ -389,6 +412,18 @@ export const ProfileAdministration: React.FC<ProfileAdministrationProps> = ({
                             className="w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg focus:ring-2 focus:ring-blue-500 outline-none dark:bg-gray-700 dark:text-white"
                             placeholder="Organización"
                          />
+                     </div>
+                     <div>
+                         <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">Teléfono de contacto</label>
+                         <input 
+                            type="tel" 
+                            inputMode="tel"
+                            value={formData.telefono}
+                            onChange={e => setFormData({...formData, telefono: e.target.value})}
+                            className="w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg focus:ring-2 focus:ring-blue-500 outline-none dark:bg-gray-700 dark:text-white"
+                            placeholder="+56 9 1234 5678"
+                         />
+                         <p className="text-[11px] text-gray-400 mt-1">Aparece en la firma de las cotizaciones.</p>
                      </div>
                      <div>
                          <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">Rol / Permisos</label>

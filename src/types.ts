@@ -79,6 +79,8 @@ export interface User {
   name: string;
   email: string;
   company?: string;
+  /** Punto 9: teléfono de contacto del ejecutivo; aparece en la firma de la cotización. */
+  telefono?: string;
   role: 'Admin' | 'Supervisor' | 'Ventas' | 'Lectura' | 'JefeSala';
   avatar?: string;
   assignedProjectIds?: string[];

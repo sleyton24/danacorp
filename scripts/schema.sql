@@ -299,6 +299,7 @@ CREATE TABLE IF NOT EXISTS users (
   password_hash TEXT NOT NULL,
   role TEXT NOT NULL,
   company TEXT,
+  telefono TEXT,
   assigned_project_ids JSONB NOT NULL DEFAULT '[]',
   activo BOOLEAN NOT NULL DEFAULT true,
   password_temporal BOOLEAN NOT NULL DEFAULT false,
