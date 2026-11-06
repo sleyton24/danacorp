@@ -311,7 +311,8 @@ export const UnitDetail: React.FC<UnitDetailProps> = ({
   const [cbrError, setCbrError] = useState<ErrorCBR | null>(null);
 
   // ── Panel de descuento ─────────────────────────────────────────────────────
-  const [discountCfg, setDiscountCfg] = useState<{ jefeMaxPct: number; supervisorMaxPct: number }>({ jefeMaxPct: 3, supervisorMaxPct: 7 });
+  // Punto 6: fallback alineado con el default canónico del backend (8%, no 7%).
+  const [discountCfg, setDiscountCfg] = useState<{ jefeMaxPct: number; supervisorMaxPct: number }>({ jefeMaxPct: 3, supervisorMaxPct: 8 });
   const [discountInput, setDiscountInput] = useState('');
   const [discountError, setDiscountError] = useState('');
   const [discountPending, setDiscountPending] = useState(false);
@@ -382,7 +383,7 @@ export const UnitDetail: React.FC<UnitDetailProps> = ({
         if (d?.discountConfig) {
           setDiscountCfg({
             jefeMaxPct: d.discountConfig.jefeMaxPct ?? 3,
-            supervisorMaxPct: d.discountConfig.supervisorMaxPct ?? 7,
+            supervisorMaxPct: d.discountConfig.supervisorMaxPct ?? 8,
           });
           setBonoPct(d.discountConfig.bonoPiePct ?? 0);
         } else {
