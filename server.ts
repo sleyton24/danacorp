@@ -813,7 +813,7 @@ async function fetchUFExterno(): Promise<{ valor: number; fecha: string } | null
 }
 
 // ── Usuarios (en tabla `users`, con hash bcrypt; seed en scripts/seed-users.ts) ─
-type AppUser = { id: string; name: string; email: string; role: string; company: string; assignedProjectIds: string[]; passwordTemporal: boolean };
+type AppUser = { id: string; name: string; email: string; role: string; company: string; telefono: string; assignedProjectIds: string[]; passwordTemporal: boolean };
 
 // Roles válidos del sistema (fuente autoritativa para validar la creación de usuarios).
 const ROLES_VALIDOS = ['Admin', 'Supervisor', 'Ventas', 'Lectura', 'JefeSala'] as const;
@@ -843,7 +843,7 @@ export function sugerirPasswordProvisoria(nombreCompleto: string, email: string)
 // es JSONB y pg lo devuelve ya parseado como array.
 async function getUserById(id: string): Promise<AppUser | undefined> {
   const r = await db.prepare(
-    'SELECT id, name, email, role, company, assigned_project_ids, password_temporal FROM users WHERE id = ?'
+    'SELECT id, name, email, role, company, telefono, assigned_project_ids, password_temporal FROM users WHERE id = ?'
   ).get(id) as Record<string, unknown> | undefined;
   if (!r) return undefined;
   return {
@@ -852,6 +852,7 @@ async function getUserById(id: string): Promise<AppUser | undefined> {
     email: r.email as string,
     role: r.role as string,
     company: (r.company as string) ?? '',
+    telefono: (r.telefono as string) ?? '',
     assignedProjectIds: (r.assigned_project_ids as string[]) ?? [],
     passwordTemporal: r.password_temporal === true,
   };
@@ -1152,7 +1153,7 @@ app.post('/api/ai/extract-transaction', requireAuth, async (req, res) => {
 app.post('/api/auth/login', loginLimiter, async (req, res) => {
   const { email, password } = req.body as { email: string; password: string };
   const row = await db.prepare(
-    'SELECT id, name, email, role, company, assigned_project_ids, password_hash, activo, password_temporal FROM users WHERE email = ?'
+    'SELECT id, name, email, role, company, telefono, assigned_project_ids, password_hash, activo, password_temporal FROM users WHERE email = ?'
   ).get(email) as Record<string, unknown> | undefined;
   if (!row || !(await bcrypt.compare(password || '', row.password_hash as string))) {
     res.status(401).json({ error: 'Credenciales incorrectas' });
@@ -1171,6 +1172,7 @@ app.post('/api/auth/login', loginLimiter, async (req, res) => {
     email: row.email as string,
     role: row.role as string,
     company: (row.company as string) ?? '',
+    telefono: (row.telefono as string) ?? '',
     assignedProjectIds: (row.assigned_project_ids as string[]) ?? [],
     passwordTemporal: row.password_temporal === true,
   };
@@ -1194,7 +1196,7 @@ app.get('/api/me', requireAuth, async (req, res) => {
 // Lista de usuarios reales (para selectores como el de Ejecutivo). Requiere JWT.
 app.get('/api/users', requireAuth, async (_req, res) => {
   const rows = await db.prepare(
-    'SELECT id, name, email, role, company, assigned_project_ids, password_temporal FROM users ORDER BY name'
+    'SELECT id, name, email, role, company, telefono, assigned_project_ids, password_temporal FROM users ORDER BY name'
   ).all() as Record<string, unknown>[];
   res.json(rows.map(r => ({
     id: r.id as string,
@@ -1202,6 +1204,7 @@ app.get('/api/users', requireAuth, async (_req, res) => {
     email: r.email as string,
     role: r.role as string,
     company: (r.company as string) ?? '',
+    telefono: (r.telefono as string) ?? '',
     assignedProjectIds: (r.assigned_project_ids as string[]) ?? [],
     passwordTemporal: r.password_temporal === true,
   })));
@@ -1215,6 +1218,8 @@ app.post('/api/users', requireAuth, requireRole('Admin'), async (req, res) => {
   const name = typeof body.name === 'string' ? body.name.trim() : '';
   const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
   const company = typeof body.company === 'string' ? body.company.trim() : '';
+  // Punto 9: teléfono de contacto del ejecutivo; sale en la firma de la cotización.
+  const telefono = typeof body.telefono === 'string' ? body.telefono.trim() : '';
   const role = typeof body.role === 'string' ? body.role : '';
 
   if (!name) { res.status(400).json({ error: 'El nombre es obligatorio' }); return; }
@@ -1246,9 +1251,9 @@ app.post('/api/users', requireAuth, requireRole('Admin'), async (req, res) => {
   const hash = await bcrypt.hash(plain, 10);
   const id = crypto.randomUUID();
   await db.prepare(`
-    INSERT INTO users (id, name, email, password_hash, role, company, assigned_project_ids, activo, password_temporal)
-    VALUES (?, ?, ?, ?, ?, ?, ?, true, true)
-  `).run(id, name, email, hash, role, company, JSON.stringify(assigned));
+    INSERT INTO users (id, name, email, password_hash, role, company, telefono, assigned_project_ids, activo, password_temporal)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, true, true)
+  `).run(id, name, email, hash, role, company, telefono, JSON.stringify(assigned));
 
   const actorId = (req as AuthenticatedRequest).userId;
   const actor = await getUserById(actorId);
@@ -1256,8 +1261,119 @@ app.post('/api/users', requireAuth, requireRole('Admin'), async (req, res) => {
   createAuditLog(actorId, actor?.name ?? 'Admin', (req as AuthenticatedRequest).userRole,
     'Crear usuario', 'User', id, `Creó al usuario ${name} <${email}> con rol ${role}`, req.ip);
 
-  const user: AppUser = { id, name, email, role, company, assignedProjectIds: assigned, passwordTemporal: true };
+  const user: AppUser = { id, name, email, role, company, telefono, assignedProjectIds: assigned, passwordTemporal: true };
   res.status(201).json({ user, passwordProvisoria: plain }); // única vez que la clave en claro sale del servidor
+});
+
+// ── 3c-bis. PATCH /api/users/:id — editar usuario (Admin) ────────────────────
+/**
+ * Punto 9. Hasta ahora la edición de perfiles era SOLO estado local del frontend: lo que
+ * se cambiaba en "Admin · Perfiles" no tocaba la BD y se perdía al recargar. Este endpoint
+ * la hace real.
+ *
+ * Nunca acepta password, password_hash, password_temporal ni activo: para la clave están
+ * reset-password y el cambio forzado; para activo, su propio flujo.
+ *
+ * Cuidado con la clave provisoria: GET /api/users/:id/provisional-password la RECALCULA
+ * desde el name/email vigentes. Si acá se cambia el nombre de un usuario que todavía no
+ * definió su clave, el hash guardado quedaría atado al nombre viejo y esa clave dejaría de
+ * servir. Por eso, cuando password_temporal sigue en true y cambia name o email, se
+ * recalcula y re-hashea la provisoria: la invariante "la clave es derivable del nombre
+ * actual" se mantiene.
+ */
+app.patch('/api/users/:id', requireAuth, requireRole('Admin'), async (req, res) => {
+  const targetId = req.params.id;
+  const actorId = (req as AuthenticatedRequest).userId;
+  const body = req.body as Record<string, unknown>;
+
+  const target = await db.prepare(
+    'SELECT id, name, email, role, company, telefono, assigned_project_ids, password_temporal FROM users WHERE id = ?'
+  ).get(targetId) as Record<string, unknown> | undefined;
+  if (!target) { res.status(404).json({ error: 'Usuario no encontrado' }); return; }
+
+  const name = body.name !== undefined
+    ? (typeof body.name === 'string' ? body.name.trim() : '')
+    : (target.name as string);
+  if (!name) { res.status(400).json({ error: 'El nombre es obligatorio' }); return; }
+
+  const email = body.email !== undefined
+    ? (typeof body.email === 'string' ? body.email.trim().toLowerCase() : '')
+    : (target.email as string);
+  if (!email) { res.status(400).json({ error: 'El correo es obligatorio' }); return; }
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    res.status(400).json({ error: 'El correo no tiene un formato válido' }); return;
+  }
+  if (email !== (target.email as string)) {
+    const dup = await db.prepare('SELECT id FROM users WHERE email = ? AND id <> ?').get(email, targetId) as { id: string } | undefined;
+    if (dup) { res.status(409).json({ error: 'Ya existe un usuario con ese correo' }); return; }
+  }
+
+  const company = body.company !== undefined
+    ? (typeof body.company === 'string' ? body.company.trim() : '')
+    : ((target.company as string) ?? '');
+  const telefono = body.telefono !== undefined
+    ? (typeof body.telefono === 'string' ? body.telefono.trim() : '')
+    : ((target.telefono as string) ?? '');
+
+  const role = body.role !== undefined
+    ? (typeof body.role === 'string' ? body.role : '')
+    : (target.role as string);
+  if (!(ROLES_VALIDOS as readonly string[]).includes(role)) {
+    res.status(400).json({ error: 'Rol inválido' }); return;
+  }
+  // Guarda anti-bloqueo: un Admin no puede quitarse a sí mismo el rol Admin. Si fuera el
+  // único, el sistema quedaría sin nadie capaz de administrarlo.
+  if (targetId === actorId && (target.role as string) === 'Admin' && role !== 'Admin') {
+    res.status(409).json({ error: 'No puedes quitarte a ti mismo el rol Admin. Pídeselo a otro administrador.' });
+    return;
+  }
+
+  let assigned: string[] = (target.assigned_project_ids as string[]) ?? [];
+  if (body.assignedProjectIds !== undefined) {
+    if (!Array.isArray(body.assignedProjectIds) || !body.assignedProjectIds.every(x => typeof x === 'string')) {
+      res.status(400).json({ error: 'assignedProjectIds debe ser un arreglo de strings' }); return;
+    }
+    assigned = body.assignedProjectIds as string[];
+  }
+  // Misma regla autoritativa que en POST: Admin y Supervisor operan TODOS los proyectos.
+  if (role === 'Admin' || role === 'Supervisor') assigned = [];
+
+  const identidadCambio = name !== (target.name as string) || email !== (target.email as string);
+  if (target.password_temporal === true && identidadCambio) {
+    const plain = sugerirPasswordProvisoria(name, email);
+    const hash = await bcrypt.hash(plain, 10);
+    await db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(hash, targetId);
+  }
+
+  await db.prepare(`
+    UPDATE users
+       SET name = ?, email = ?, company = ?, telefono = ?, role = ?,
+           assigned_project_ids = ?, updated_at = now()
+     WHERE id = ?
+  `).run(name, email, company, telefono, role, JSON.stringify(assigned), targetId);
+
+  const cambios: string[] = [];
+  if (name !== (target.name as string)) cambios.push(`nombre → ${name}`);
+  if (email !== (target.email as string)) cambios.push(`correo → ${email}`);
+  if (company !== (((target.company as string)) ?? '')) cambios.push(`empresa → ${company || '(vacío)'}`);
+  if (telefono !== (((target.telefono as string)) ?? '')) cambios.push(`teléfono → ${telefono || '(vacío)'}`);
+  if (role !== (target.role as string)) cambios.push(`rol ${target.role as string} → ${role}`);
+  if (JSON.stringify(assigned) !== JSON.stringify((target.assigned_project_ids as string[]) ?? [])) {
+    cambios.push(`proyectos asignados (${assigned.length})`);
+  }
+
+  const actor = await getUserById(actorId);
+  createAuditLog(actorId, actor?.name ?? 'Admin', (req as AuthenticatedRequest).userRole,
+    'Editar usuario', 'User', targetId,
+    cambios.length ? `Editó a ${target.name as string}: ${cambios.join(', ')}` : `Guardó a ${target.name as string} sin cambios`,
+    req.ip);
+
+  const user: AppUser = {
+    id: targetId, name, email, role, company, telefono,
+    assignedProjectIds: assigned,
+    passwordTemporal: target.password_temporal === true,
+  };
+  res.json({ user });
 });
 
 // ── 3d. POST /api/users/:id/reset-password — regenerar clave provisoria (Admin) ─
@@ -1295,10 +1411,11 @@ app.get('/api/users/:id/provisional-password', requireAuth, requireRole('Admin')
     return;
   }
 
-  // NOTA: se recalcula desde el `name` ACTUAL. Hoy es seguro porque no existe PATCH /api/users/:id
-  // (el nombre no cambia tras el reset). Cuando se implemente la edición persistente del nombre,
-  // el hash guardado quedaría atado al nombre viejo y esta clave dejaría de servir: en ese momento
-  // hay que derivar la clave del nombre vigente al reset (o versionar), no del nombre editado.
+  // NOTA: se recalcula desde el `name` ACTUAL. La invariante que lo hace seguro es que el
+  // hash guardado siempre derive del nombre vigente. PATCH /api/users/:id la sostiene:
+  // cuando edita name/email de un usuario con password_temporal=true, re-hashea la clave
+  // provisoria con el nombre nuevo. Cualquier otra vía que edite el nombre tiene que hacer
+  // lo mismo, o esta clave deja de servir sin aviso.
   const actorId = (req as AuthenticatedRequest).userId;
   const actor = await getUserById(actorId);
   createAuditLog(actorId, actor?.name ?? 'Admin', (req as AuthenticatedRequest).userRole,
@@ -2933,16 +3050,29 @@ app.get('/api/clients/:id/quotations', requireAuth, async (req, res) => {
   if (!client) { res.status(404).json({ error: 'Cliente no encontrado' }); return; }
   await auditProjectAccess(req, client.project_id, 'GET /api/clients/:id/quotations');
 
+  /**
+   * Punto 3: el cruce era por igualdad EXACTA de cliente_rut / cliente_nombre, así que
+   * "12.345.678-9" en la ficha y "123456789" tecleado en el cotizador no se encontraban
+   * y la ficha mostraba "Sin cotizaciones generadas". Se compara normalizado por ambos
+   * lados: RUT sin puntos ni guión y en mayúscula, nombre sin espacios extremos y sin
+   * distinguir mayúsculas. Un RUT o nombre vacío no debe hacer match con otro vacío, de
+   * ahí los guardas <> ''.
+   */
+  const rutNorm = (client.rut || '').replace(/[^0-9kK]/g, '').toUpperCase();
+  const nombreNorm = (client.nombre || '').trim().toLowerCase();
+
   const rows = await db.prepare(`
     SELECT * FROM quotation_drafts
     WHERE estado = 'generada'
       AND (
-        (cliente_rut IS NOT NULL AND cliente_rut = ?)
-        OR (cliente_nombre IS NOT NULL AND cliente_nombre = ?)
+        (? <> '' AND cliente_rut IS NOT NULL
+          AND upper(replace(replace(cliente_rut, '.', ''), '-', '')) = ?)
+        OR (? <> '' AND cliente_nombre IS NOT NULL
+          AND lower(btrim(cliente_nombre)) = ?)
         OR (cliente_id IS NOT NULL AND cliente_id = ?)
       )
     ORDER BY fecha_generada DESC
-  `).all(client.rut || '', client.nombre || '', client.id) as Array<Record<string, unknown>>;
+  `).all(rutNorm, rutNorm, nombreNorm, nombreNorm, client.id) as Array<Record<string, unknown>>;
 
   const result = rows.map(r => {
     let parsedData: Record<string, unknown> = {};
@@ -4335,6 +4465,8 @@ if (isMain) {
       // DEFAULT false cubre las filas existentes (seed incluido): sus claves ya son conocidas
       // y no deben rotarse. Solo los usuarios creados vía POST /api/users nacen con true.
       await db.prepare(`ALTER TABLE users ADD COLUMN IF NOT EXISTS password_temporal BOOLEAN NOT NULL DEFAULT false`).run();
+      // ── Punto 9: teléfono de contacto del ejecutivo, para la firma de la cotización ──
+      await db.prepare(`ALTER TABLE users ADD COLUMN IF NOT EXISTS telefono TEXT`).run();
       {
         // Una sola vez (flag): permite que un Admin reactive la cuenta luego sin que el arranque la vuelva a apagar.
         const done = await db.prepare("SELECT value FROM app_state WHERE key = 'migration_lectura_desactivada'").get() as { value: string } | undefined;

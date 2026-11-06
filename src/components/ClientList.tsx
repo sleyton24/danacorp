@@ -9,23 +9,8 @@ import {
   Lock, XCircle, Info, CheckCircle2, UserPlus, Globe
 } from 'lucide-react';
 
-// ── RUT Chileno validator ────────────────────────────────────────────────────
-function isValidRut(rut: string): boolean {
-  if (!rut) return false;
-  const clean = rut.replace(/\./g, '').replace(/-/g, '').toUpperCase();
-  if (clean.length < 2) return false;
-  const body = clean.slice(0, -1);
-  const dv = clean.slice(-1);
-  if (!/^\d+$/.test(body)) return false;
-  let sum = 0; let mul = 2;
-  for (let i = body.length - 1; i >= 0; i--) {
-    sum += parseInt(body[i]) * mul;
-    mul = mul === 7 ? 2 : mul + 1;
-  }
-  const expected = 11 - (sum % 11);
-  const expectedChar = expected === 11 ? '0' : expected === 10 ? 'K' : String(expected);
-  return dv === expectedChar;
-}
+// Punto 2: validación y formato de RUT viven en utils/rut.ts, compartidos con el cotizador.
+import { formatRut, isValidRut } from '../utils/rut';
 import { cargarXlsx, descargarXlsx } from '../utils/xlsxDescarga';
 
 interface ClientListProps {
@@ -971,6 +956,11 @@ export const ClientList: React.FC<ClientListProps> = ({
                   </label>
                   <input required type="text" value={editingClient?.rut || ''}
                     onChange={e => setEditingClient({...editingClient, rut: e.target.value})}
+                    onBlur={e => {
+                      // Punto 2: se acepta "123456789" y se normaliza al salir del campo.
+                      const fmt = formatRut(e.target.value);
+                      if (fmt !== e.target.value) setEditingClient({...editingClient, rut: fmt});
+                    }}
                     placeholder="12.345.678-9"
                     className={`w-full p-2.5 bg-gray-50 border rounded-xl text-sm font-mono outline-none focus:ring-2 focus:ring-blue-100 ${editingClient?.rut && !isValidRut(editingClient.rut) ? 'border-red-300' : 'border-gray-200'}`} />
                 </div>
@@ -1059,6 +1049,10 @@ export const ClientList: React.FC<ClientListProps> = ({
                     <label className="text-[10px] font-black text-gray-400 uppercase block mb-1.5 tracking-widest">RUT Representante</label>
                     <input type="text" value={editingClient?.representanteRut || ''}
                       onChange={e => setEditingClient({...editingClient, representanteRut: e.target.value})}
+                      onBlur={e => {
+                        const fmt = formatRut(e.target.value);
+                        if (fmt !== e.target.value) setEditingClient({...editingClient, representanteRut: fmt});
+                      }}
                       placeholder="12.345.678-9"
                       className="w-full p-2.5 bg-gray-50 border border-gray-200 rounded-xl text-sm font-mono outline-none focus:ring-2 focus:ring-blue-100" />
                   </div>
