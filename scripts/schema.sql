@@ -57,6 +57,7 @@ CREATE TABLE IF NOT EXISTS clients (
   ejecutivo_id TEXT,
   estado TEXT DEFAULT 'Activo' NOT NULL,
   fecha_registro TEXT,
+  canal_registro TEXT,
   representante_nombre TEXT,
   representante_rut TEXT,
   representante_nacionalidad TEXT,

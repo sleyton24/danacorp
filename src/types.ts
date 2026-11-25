@@ -1,4 +1,6 @@
-﻿export interface PaymentItem {
+﻿import type { CanalRegistro } from './utils/canalRegistro';
+
+export interface PaymentItem {
   uid: string;          // identidad estable de la fila (Bloque C). NO es el label editable.
   id: string;           // label editable por el usuario ("Cuota 1", "Promesa"…), decorativo.
   date: string;
@@ -45,6 +47,8 @@ export interface Client {
   ejecutivoId?: string;
   estado: 'Activo' | 'Prospecto' | 'Cerrado' | 'Desistido';
   fechaRegistro: string;
+  /** Por dónde llegó el prospecto. Obligatorio al crear; los clientes antiguos no lo tienen. */
+  canalRegistro?: CanalRegistro;
   historial: ClientHistory[];
   documents: ClientDocument[];
   representanteNombre?: string;

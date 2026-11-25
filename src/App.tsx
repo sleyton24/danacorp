@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
-import { Client, RealEstateUnit, Project, User, AuditLogEntry, Notification as AppNotification } from './types';
+import { Client, RealEstateUnit, Project, User, Notification as AppNotification } from './types';
 import { Sidebar } from './components/Sidebar';
 import { MobileNav } from './components/MobileNav';
 import { LoginScreen } from './components/LoginScreen';
@@ -90,7 +90,6 @@ const App: React.FC = () => {
   const [users, setUsers] = useState<User[]>(defaultUsers);
   const [currentProjectId, setCurrentProjectId] = useState<string | null>(null);
   const [selectedUnit, setSelectedUnit] = useState<RealEstateUnit | null>(null);
-  const [auditLogs, setAuditLogs] = useState<AuditLogEntry[]>([]);
   const [notifications, setNotifications] = useState<AppNotification[]>([]);
   const [pendingApprovalsCount, setPendingApprovalsCount] = useState(0);
   const [darkMode, setDarkMode] = useState(false);
@@ -367,17 +366,7 @@ const App: React.FC = () => {
   // Helper para centralizar la Bitácora
   const addAuditLog = (section: string, action: string, target: string, details: string) => {
       if (!currentUser) return;
-      const newLog: AuditLogEntry = {
-          id: Math.random().toString(36).substr(2, 9),
-          timestamp: new Date().toISOString(),
-          userId: currentUser.id,
-          userName: currentUser.name,
-          section,
-          action,
-          target,
-          details
-      };
-      setAuditLogs(prev => [newLog, ...prev]);
+      // La vista Bitácora lee de audit_logs en el servidor; acá solo se registra.
       const tok = tokenRef.current;
       if (tok) {
         fetch('/api/audit-logs', {
@@ -389,7 +378,9 @@ const App: React.FC = () => {
             entityId: target,
             description: details,
           }),
-        }).catch(() => {});
+        }).then(r => {
+          if (!r.ok) console.error('[bitácora] no se registró el evento', `${section}:${action}`, r.status);
+        }).catch(err => console.error('[bitácora] no se registró el evento', `${section}:${action}`, err));
       }
   };
 
@@ -1114,6 +1105,7 @@ const App: React.FC = () => {
                 initialExpandedId={expandedClientId}
                 showToast={showToast}
                 projects={projects}
+                currentProjectId={currentProjectId}
                 onOpenDraft={(draftId: string) => {
                   setPendingOpenDraftId(draftId);
                   setCurrentView('quoter');
@@ -1156,7 +1148,7 @@ const App: React.FC = () => {
             )}
             {renderView === 'audit' && (
               <React.Suspense fallback={<LazyFallback />}>
-                <AuditLogView logs={auditLogs} />
+                <AuditLogView />
               </React.Suspense>
             )}
             {renderView === 'settings' && <SettingsPanel currentUser={currentUser} users={users} onAddUser={u => setUsers(p => [...p, u])} onDeleteUser={id => setUsers(p => p.filter(u => u.id !== id))} onUpdateUser={u => setUsers(p => p.map(x => x.id === u.id ? u : x))} darkMode={darkMode} toggleDarkMode={() => setDarkMode(!darkMode)} />}

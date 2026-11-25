@@ -4,6 +4,7 @@ import { estaVinculadaA } from '../utils/analytics';
 import { calcValorTotal, calcBonificacion, calcFormaPagoFija, PROMESA_PCT_MIN } from '../utils/pricingUtils';
 import { formatUF as formatUFShared, formatCLP as formatCLPShared, formatPct as formatPctShared } from '../utils/format';
 import { formatRut } from '../utils/rut';
+import { CANALES_REGISTRO } from '../utils/canalRegistro';
 import {
   Search, Trash2, CheckCircle, FileText, Calendar,
   Building, Car, Package, Calculator, Save, AlertTriangle,
@@ -250,7 +251,7 @@ export const Quoter: React.FC<QuoterProps> = ({
   const emptyClient: Partial<Client> = {
     tipoPersona: 'Natural', nombre: '', rut: '', email: '', telefono: '',
     nacionalidad: 'Chilena', profesion: '', sueldoRange: '', fechaNacimiento: '',
-    direccion: '', ciudad: '', comuna: '', region: '', estado: 'Prospecto',
+    direccion: '', ciudad: '', comuna: '', region: '', estado: 'Prospecto', canalRegistro: undefined,
     representanteNacionalidad: 'Chilena',
   };
   const [selectedClient, setSelectedClient] = useState<Partial<Client>>(emptyClient);
@@ -715,7 +716,7 @@ export const Quoter: React.FC<QuoterProps> = ({
     setSelectedClient({
       tipoPersona: 'Natural', nombre: '', rut: '', email: '', telefono: '',
       nacionalidad: 'Chilena', profesion: '', sueldoRange: '', fechaNacimiento: '',
-      direccion: '', ciudad: '', comuna: '', region: '', estado: 'Prospecto',
+      direccion: '', ciudad: '', comuna: '', region: '', estado: 'Prospecto', canalRegistro: undefined,
       representanteNacionalidad: 'Chilena',
     });
     setAdjustDrafts({});
@@ -1615,6 +1616,12 @@ export const Quoter: React.FC<QuoterProps> = ({
       alert('Faltan datos obligatorios del cliente (nombre y RUT).');
       return;
     }
+    // Igual que el correo: un borrador anterior al campo puede retomarse directo en el paso 3.
+    if (!selectedClient.canalRegistro) {
+      alert('Indica el canal de registro del cotizante (Web o Sala de Ventas).');
+      setStep(1);
+      return;
+    }
     // Punto 5: también se valida acá, no solo en el paso 1 — un borrador antiguo puede
     // haberse guardado sin correo y se retoma directo en el paso 3.
     if (!emailValido(selectedClient.email)) {
@@ -2044,6 +2051,20 @@ export const Quoter: React.FC<QuoterProps> = ({
                       className="w-full pl-10 p-3 border border-gray-200 rounded-xl outline-none focus:ring-2 focus:ring-blue-100" />
                   </div>
                 </div>
+                <div>
+                  {/* Canal de registro: obligatorio. Si el cliente ya existía, la cotización
+                      nueva sobrescribe su canal con el que se elija acá. */}
+                  <label className="text-[10px] font-black text-gray-400 uppercase mb-1.5 block tracking-widest">Canal de registro *</label>
+                  <div role="radiogroup" aria-label="Canal de registro" className="flex gap-2 p-1 bg-gray-100 rounded-xl">
+                    {CANALES_REGISTRO.map(canal => (
+                      <button key={canal} type="button" role="radio" aria-checked={selectedClient.canalRegistro === canal}
+                        onClick={() => handleClientChange('canalRegistro', canal)}
+                        className={`flex-1 min-h-[44px] px-3 rounded-lg font-bold text-xs transition-all ${selectedClient.canalRegistro === canal ? 'bg-white text-blue-600 shadow-sm' : 'text-gray-400 hover:text-gray-600'}`}>
+                        {canal}
+                      </button>
+                    ))}
+                  </div>
+                </div>
               </div>
               {selectedClient.tipoPersona === 'Natural' && (
                 <div className="grid grid-cols-1 md:grid-cols-3 gap-6 pt-6 border-t border-gray-50">
@@ -2134,7 +2155,7 @@ export const Quoter: React.FC<QuoterProps> = ({
 
           <div className="flex justify-stretch sm:justify-end pt-8 border-t border-gray-100">
             <button
-              disabled={!selectedClient.nombre?.trim() || !selectedClient.rut?.trim() || !emailValido(selectedClient.email)}
+              disabled={!selectedClient.nombre?.trim() || !selectedClient.rut?.trim() || !emailValido(selectedClient.email) || !selectedClient.canalRegistro}
               onClick={async () => { await saveImmediately(); setStep(2); }}
               className="w-full sm:w-auto min-h-[48px] px-8 sm:px-12 py-4 bg-blue-600 text-white font-black rounded-2xl disabled:opacity-50 hover:bg-blue-700 transition-all shadow-xl active:scale-95 uppercase tracking-widest text-xs">
               Continuar a Selección de Unidades

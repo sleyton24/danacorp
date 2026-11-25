@@ -12,6 +12,7 @@ import {
 // Punto 2: validación y formato de RUT viven en utils/rut.ts, compartidos con el cotizador.
 import { formatRut, isValidRut } from '../utils/rut';
 import { cargarXlsx, descargarXlsx } from '../utils/xlsxDescarga';
+import { CANALES_REGISTRO, CANAL_SIN_REGISTRAR, normalizarCanalRegistro, type CanalRegistro } from '../utils/canalRegistro';
 
 interface ClientListProps {
   clients: Client[];
@@ -30,6 +31,8 @@ interface ClientListProps {
   onOpenDraft?: (draftId: string) => void;
   /** Proyecto terminado: solo consulta. El backend igual rechaza con 409. */
   proyectoTerminado?: boolean;
+  /** Proyecto activo: la carga masiva lo necesita para no dejar clientes sin proyecto. */
+  currentProjectId?: string | null;
 }
 
 const parseDate = (dateStr: string): number => {
@@ -66,8 +69,10 @@ const CLIENT_TEMPLATE_HEADERS = [
   'Nacionalidad',
   'Nombre Representante (Si es Juridica)',
   'RUT Representante',
-  'Nacionalidad Representante'
+  'Nacionalidad Representante',
+  'Canal Registro (Web/Sala de Ventas)'
 ];
+const COL_CANAL = 'Canal Registro (Web/Sala de Ventas)';
 
 export const ClientList: React.FC<ClientListProps> = ({
   clients,
@@ -85,9 +90,11 @@ export const ClientList: React.FC<ClientListProps> = ({
   projects = [],
   onOpenDraft,
   proyectoTerminado,
+  currentProjectId,
 }) => {
   const [searchTerm, setSearchTerm] = useState('');
   const [filterStatus, setFilterStatus] = useState<string>('Todos');
+  const [filterCanal, setFilterCanal] = useState<'Todos' | CanalRegistro | typeof CANAL_SIN_REGISTRAR>('Todos');
   const [expandedClientId, setExpandedClientId] = useState<string | null>(null);
   const [openMenuClientId, setOpenMenuClientId] = useState<string | null>(null);
 
@@ -172,14 +179,15 @@ export const ClientList: React.FC<ClientListProps> = ({
   const filteredClients = useMemo(() => {
       return clients.filter(c => {
         const matchesStatus = filterStatus === 'Todos' || c.estado === filterStatus;
+        const matchesCanal = filterCanal === 'Todos' || (c.canalRegistro ?? CANAL_SIN_REGISTRAR) === filterCanal;
         const term = searchTerm.toLowerCase();
         const matchesName = c.nombre.toLowerCase().includes(term);
         const matchesRut = c.rut.toLowerCase().includes(term);
         const clientUnits = units.filter(u => u.clienteId === c.id);
         const matchesUnit = clientUnits.some(u => u.numero.toLowerCase().includes(term));
-        return matchesStatus && (matchesName || matchesRut || matchesUnit);
+        return matchesStatus && matchesCanal && (matchesName || matchesRut || matchesUnit);
       });
-  }, [clients, searchTerm, filterStatus, units]);
+  }, [clients, searchTerm, filterStatus, filterCanal, units]);
 
   const sortedClients = useMemo(() => {
       const statusPriority: Record<string, number> = { 'Activo': 1, 'Prospecto': 2, 'Cerrado': 3, 'Desistido': 4 };
@@ -223,8 +231,8 @@ export const ClientList: React.FC<ClientListProps> = ({
     const XLSX = await cargarXlsx();
     const ws = XLSX.utils.aoa_to_sheet([
       CLIENT_TEMPLATE_HEADERS,
-      ['Natural', 'Juan Perez', '12.345.678-9', 'juan@ejemplo.com', '912345678', 'Av Siempre Viva 123', 'Providencia', 'Santiago', 'Metropolitana', 'Ingeniero', '$1.000.000 - $2.000.000', '15-05-1985', 'Chilena', '', '', ''],
-      ['Juridica', 'Inversiones ABC SpA', '77.123.456-0', 'contacto@abc.cl', '222334455', 'Calle Centrica 500', 'Santiago', 'Santiago', 'Metropolitana', 'Inversiones', '>$4.500.000', '', 'Chilena', 'Carlos Perez', '8.123.456-7', 'Chilena']
+      ['Natural', 'Juan Perez', '12.345.678-9', 'juan@ejemplo.com', '912345678', 'Av Siempre Viva 123', 'Providencia', 'Santiago', 'Metropolitana', 'Ingeniero', '$1.000.000 - $2.000.000', '15-05-1985', 'Chilena', '', '', '', 'Sala de Ventas'],
+      ['Juridica', 'Inversiones ABC SpA', '77.123.456-0', 'contacto@abc.cl', '222334455', 'Calle Centrica 500', 'Santiago', 'Santiago', 'Metropolitana', 'Inversiones', '>$4.500.000', '', 'Chilena', 'Carlos Perez', '8.123.456-7', 'Chilena', 'Web']
     ]);
     const wb = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(wb, ws, "Clientes");
@@ -262,6 +270,8 @@ export const ClientList: React.FC<ClientListProps> = ({
             representanteNombre: row['Nombre Representante (Si es Juridica)'] || '',
             representanteRut: row['RUT Representante'] || '',
             representanteNacionalidad: row['Nacionalidad Representante'] || 'Chilena',
+            // Vacío o no reconocido queda undefined: el servidor rechaza esa fila.
+            canalRegistro: normalizarCanalRegistro(row[COL_CANAL]) ?? undefined,
             estado: 'Prospecto',
             fechaRegistro: new Date().toLocaleDateString('es-CL'),
             historial: [{ fecha: new Date().toLocaleDateString('es-CL'), tipo: 'Creación', descripcion: 'Carga Masiva Excel', usuario: currentUser.name }],
@@ -277,6 +287,8 @@ export const ClientList: React.FC<ClientListProps> = ({
     }
   };
 
+  const bulkSinCanal = bulkParsedClients.filter(c => !c.canalRegistro).length;
+
   const handleConfirmBulkUpload = async () => {
     const tok = localStorage.getItem('dw_token');
     if (!tok) { showToast?.('Sin sesión activa', 'error'); return; }
@@ -285,17 +297,28 @@ export const ClientList: React.FC<ClientListProps> = ({
       const res = await fetch('/api/clients/bulk-import', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tok}` },
-        body: JSON.stringify({ clients: bulkParsedClients }),
+        // projectId: sin él los clientes quedaban con project_id vacío en la BD.
+        body: JSON.stringify({ clients: bulkParsedClients, projectId: currentProjectId }),
       });
-      const result = await res.json() as { success: number; errors: string[] };
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({})) as { error?: string };
+        showToast?.(err.error || 'Error en la importación masiva', 'error');
+        return;
+      }
+      const result = await res.json() as { success: number; errors: string[]; importedIds?: string[] };
 
-      // Actualizar UI con los clientes parseados del Excel
-      bulkParsedClients.forEach(c => onAddClient(c));
+      // Solo se agregan a la lista los que el servidor aceptó; las filas rechazadas
+      // (p. ej. sin canal de registro) no deben aparecer como cargadas.
+      const aceptados = new Set(result.importedIds ?? []);
+      bulkParsedClients.filter(c => aceptados.has(c.id)).forEach(c => onAddClient(c));
 
       setBulkParsedClients([]);
       setIsBulkModalOpen(false);
+      const detalle = result.errors.length > 0
+        ? ` — ${result.errors.length} rechazadas: ${result.errors.slice(0, 3).join('; ')}${result.errors.length > 3 ? '…' : ''}`
+        : '';
       showToast?.(
-        `${result.success} prospectos importados` + (result.errors.length > 0 ? ` (${result.errors.length} errores)` : ''),
+        `${result.success} prospectos importados${detalle}`,
         result.errors.length > 0 ? 'warning' : 'success'
       );
     } catch {
@@ -360,6 +383,10 @@ export const ClientList: React.FC<ClientListProps> = ({
   const handleSaveClient = (e: React.FormEvent) => {
     e.preventDefault();
     if (isReadOnly) return;
+    if (editingClient && !editingClient.id && !editingClient.canalRegistro) {
+      showToast?.('Indica el canal de registro del prospecto (Web o Sala de Ventas).', 'error');
+      return;
+    }
     if (editingClient) {
       try {
         if (editingClient.id) {
@@ -488,6 +515,13 @@ export const ClientList: React.FC<ClientListProps> = ({
             </button>
           ))}
         </div>
+        <select value={filterCanal} aria-label="Filtrar por canal de registro"
+          onChange={e => setFilterCanal(e.target.value as typeof filterCanal)}
+          className="min-h-[48px] px-3 bg-white border border-gray-200 rounded-xl text-xs font-bold text-gray-600 outline-none focus:ring-2 focus:ring-blue-100">
+          <option value="Todos">Canal: todos</option>
+          {CANALES_REGISTRO.map(c => <option key={c} value={c}>{c}</option>)}
+          <option value={CANAL_SIN_REGISTRAR}>{CANAL_SIN_REGISTRAR}</option>
+        </select>
       </div>
 
       <div className="bg-white rounded-2xl border border-gray-100 shadow-sm">
@@ -534,6 +568,9 @@ export const ClientList: React.FC<ClientListProps> = ({
                         <span className={`inline-block px-2 py-0.5 rounded text-[10px] font-bold uppercase tracking-tight ${getStatusStyle(client.estado)}`}>
                           {client.estado}
                         </span>
+                        <div className={`mt-1 text-[10px] font-semibold ${client.canalRegistro ? 'text-gray-500' : 'text-gray-300 italic'}`}>
+                          {client.canalRegistro ?? CANAL_SIN_REGISTRAR}
+                        </div>
                       </td>
                       <td className="px-6 py-4">
                         <div className="flex flex-wrap gap-1">
@@ -938,6 +975,18 @@ export const ClientList: React.FC<ClientListProps> = ({
                     <option value="Desistido">Desistido</option>
                   </select>
                 </div>
+                <div className="w-full sm:w-44">
+                  <label className="text-[10px] font-black text-gray-400 uppercase block mb-1.5 tracking-widest">
+                    Canal de registro{!editingClient?.id && ' *'}
+                  </label>
+                  {/* Obligatorio al crear. Al editar un cliente antiguo se puede completar, no exigir. */}
+                  <select value={editingClient?.canalRegistro || ''} required={!editingClient?.id}
+                    onChange={e => setEditingClient({...editingClient, canalRegistro: (e.target.value || undefined) as CanalRegistro | undefined})}
+                    className="w-full p-2.5 bg-gray-50 border border-gray-200 rounded-xl text-sm font-bold outline-none focus:ring-2 focus:ring-blue-100">
+                    <option value="" disabled={!!editingClient?.canalRegistro || !editingClient?.id}>Seleccionar…</option>
+                    {CANALES_REGISTRO.map(c => <option key={c} value={c}>{c}</option>)}
+                  </select>
+                </div>
               </div>
 
               {/* Datos básicos */}
@@ -1114,12 +1163,12 @@ export const ClientList: React.FC<ClientListProps> = ({
             <div className="p-8 space-y-6">
               <div className="bg-blue-50 p-6 rounded-2xl border border-blue-100 flex items-start gap-4">
                 <div className="p-2 bg-blue-600 text-white rounded-lg"><Info className="w-6 h-6" /></div>
-                <div><h4 className="font-bold text-blue-900">Instrucciones de Carga</h4><p className="text-sm text-blue-700 mt-1">Descarga la plantilla, completa los datos de tus prospectos y sube el archivo Excel (.xlsx).</p><button onClick={handleDownloadTemplate} className="mt-4 text-xs font-black bg-white text-blue-600 px-4 py-2 rounded-lg border border-blue-200 flex items-center gap-2 hover:bg-blue-50 shadow-sm uppercase tracking-widest"><Download className="w-4 h-4" /> Descargar Plantilla</button></div>
+                <div><h4 className="font-bold text-blue-900">Instrucciones de Carga</h4><p className="text-sm text-blue-700 mt-1">Descarga la plantilla, completa los datos de tus prospectos y sube el archivo Excel (.xlsx). La columna <b>Canal Registro</b> es obligatoria: Web o Sala de Ventas.</p><button onClick={handleDownloadTemplate} className="mt-4 text-xs font-black bg-white text-blue-600 px-4 py-2 rounded-lg border border-blue-200 flex items-center gap-2 hover:bg-blue-50 shadow-sm uppercase tracking-widest"><Download className="w-4 h-4" /> Descargar Plantilla</button></div>
               </div>
               <div onClick={() => bulkFileInputRef.current?.click()} className="border-3 border-dashed border-gray-200 rounded-3xl p-12 flex flex-col items-center justify-center gap-4 hover:border-blue-400 hover:bg-blue-50/10 cursor-pointer transition-all">
                 <input type="file" ref={bulkFileInputRef} onChange={handleBulkFileChange} className="hidden" accept=".xlsx, .xls" />
                 <div className="w-16 h-16 bg-gray-50 rounded-full flex items-center justify-center text-gray-400"><Upload className="w-10 h-10" /></div>
-                <div className="text-center"><p className="text-lg font-bold text-gray-700">{bulkParsedClients.length > 0 ? `${bulkParsedClients.length} prospectos listos` : 'Sube tu Excel aquí'}</p><p className="text-xs text-gray-400 mt-1">{bulkParsedClients.length > 0 ? 'Haz clic para cambiar archivo' : 'Soporta formatos .xlsx y .xls'}</p></div>
+                <div className="text-center"><p className="text-lg font-bold text-gray-700">{bulkParsedClients.length > 0 ? `${bulkParsedClients.length} prospectos listos` : 'Sube tu Excel aquí'}</p>{bulkSinCanal > 0 && <p className="text-xs font-bold text-amber-600 mt-1">{bulkSinCanal} fila(s) sin canal de registro válido: se rechazarán al importar.</p>}<p className="text-xs text-gray-400 mt-1">{bulkParsedClients.length > 0 ? 'Haz clic para cambiar archivo' : 'Soporta formatos .xlsx y .xls'}</p></div>
               </div>
               <div className="flex gap-4"><button onClick={() => setIsBulkModalOpen(false)} className="flex-1 py-3 text-gray-500 font-bold hover:bg-gray-50 rounded-xl uppercase tracking-widest text-[11px]">Cancelar</button><button disabled={bulkParsedClients.length === 0} onClick={handleConfirmBulkUpload} className="flex-1 py-3 bg-green-600 text-white font-bold rounded-xl shadow-lg hover:bg-green-700 disabled:opacity-50 transition-all flex items-center justify-center gap-2 uppercase tracking-widest text-[11px]"><CheckSquare className="w-5 h-5" /> Importar Prospectos</button></div>
             </div>

@@ -81,6 +81,7 @@ export const DownloadsView: React.FC<DownloadsViewProps> = ({ units, clients, pr
         'RUT Titular': client?.rut || '-',
         'Email Titular': client?.email || '-',
         'Teléfono Titular': client?.telefono || '-',
+        'Canal Registro Titular': client ? (client.canalRegistro || 'Sin registrar') : '-',
       };
 
       // Agregar columnas dinámicas para Estacionamientos

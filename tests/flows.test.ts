@@ -258,6 +258,19 @@ describe('Seguridad — IDOR y roles', () => {
     expect(bad.status).toBe(400);
   });
 
+  // La vista Bitácora lee de GET /api/audit-logs: debe traer eventos del frontend y del servidor (login).
+  it('GET /api/audit-logs devuelve eventos del frontend y del servidor, más recientes primero', async () => {
+    await request(app).post('/api/audit-logs').set(auth(adminToken))
+      .send({ action: 'Clientes:Creación', entityType: 'Clientes', entityId: 'Bitacora GET', description: 'ok' });
+    const res = await request(app).get('/api/audit-logs?limit=500').set(auth(adminToken));
+    expect(res.status).toBe(200);
+    const rows = res.body as Array<{ action: string; entity_id: string | null; created_at: string }>;
+    expect(rows.some(r => r.action === 'Clientes:Creación' && r.entity_id === 'Bitacora GET')).toBe(true);
+    expect(rows.some(r => r.action === 'Login')).toBe(true);
+    const fechas = rows.map(r => new Date(r.created_at).getTime());
+    expect([...fechas].sort((a, b) => b - a)).toEqual(fechas);
+  });
+
   // P4.1: cuenta desactivada (activo=false) no puede autenticarse; error genérico.
   it('login rechazado si activo=false, con error genérico (no revela la cuenta)', async () => {
     await pool.query("UPDATE users SET activo = false WHERE email = 'lectura@danacorp.cl'");

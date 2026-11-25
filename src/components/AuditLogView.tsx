@@ -1,14 +1,37 @@
-import React, { useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import { AuditLogEntry } from '../types';
-import { Search, Clock, ShieldAlert, Filter } from 'lucide-react';
+import { Search, Clock, ShieldAlert, Filter, RefreshCw } from 'lucide-react';
+import { AuditLogRow, mapAuditLogRow } from '../utils/auditLog';
 
-interface AuditLogViewProps {
-  logs: AuditLogEntry[];
-}
+const AUDIT_LIMIT = 500;
 
-export const AuditLogView: React.FC<AuditLogViewProps> = ({ logs }) => {
+export const AuditLogView: React.FC = () => {
   const [searchTerm, setSearchTerm] = useState('');
   const [filterSection, setFilterSection] = useState('Todas');
+  const [logs, setLogs] = useState<AuditLogEntry[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+
+  // La bitácora vive en audit_logs (servidor); se lee cada vez que se abre la vista.
+  const cargar = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const tok = localStorage.getItem('dw_token');
+      const res = await fetch(`/api/audit-logs?limit=${AUDIT_LIMIT}`, {
+        headers: tok ? { Authorization: `Bearer ${tok}` } : {},
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const rows = await res.json() as AuditLogRow[];
+      setLogs(rows.map(mapAuditLogRow));
+    } catch (e) {
+      setError(`No se pudo cargar la bitácora (${e instanceof Error ? e.message : 'error'}).`);
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => { void cargar(); }, [cargar]);
 
   const filteredLogs = logs.filter(log => {
       const matchesSearch = log.userName.toLowerCase().includes(searchTerm.toLowerCase()) || 
@@ -26,9 +49,12 @@ export const AuditLogView: React.FC<AuditLogViewProps> = ({ logs }) => {
         <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4">
             <div>
             <h2 className="text-2xl font-bold text-gray-800 dark:text-white flex items-center gap-2"><ShieldAlert className="w-6 h-6 text-purple-600" /> Bitácora de Sistema</h2>
-            <p className="text-gray-500 dark:text-gray-400 text-sm mt-1">Auditoría cronológica de cambios y acciones operacionales.</p>
+            <p className="text-gray-500 dark:text-gray-400 text-sm mt-1">Auditoría cronológica de cambios y acciones operacionales (últimos {AUDIT_LIMIT} eventos).</p>
             </div>
+            <button onClick={() => void cargar()} disabled={loading} className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-purple-50 dark:bg-purple-900/30 text-purple-700 dark:text-purple-300 text-sm font-bold border border-purple-100 dark:border-purple-800 disabled:opacity-50"><RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} /> Actualizar</button>
         </div>
+
+        {error && <div className="rounded-xl border border-red-200 bg-red-50 text-red-700 text-sm px-4 py-3">{error}</div>}
 
         <div className="bg-white dark:bg-gray-800 rounded-xl shadow-sm border border-gray-200 dark:border-gray-700 p-4 flex flex-col md:flex-row gap-4">
             <div className="relative flex-1">
@@ -56,7 +82,7 @@ export const AuditLogView: React.FC<AuditLogViewProps> = ({ logs }) => {
                     </thead>
                     <tbody className="divide-y divide-gray-100 dark:divide-gray-700">
                         {filteredLogs.length === 0 ? (
-                            <tr><td colSpan={5} className="px-6 py-12 text-center text-gray-400 italic">No se registran eventos.</td></tr>
+                            <tr><td colSpan={5} className="px-6 py-12 text-center text-gray-400 italic">{loading ? 'Cargando eventos…' : 'No se registran eventos.'}</td></tr>
                         ) : filteredLogs.map((log) => (
                             <tr key={log.id} className="hover:bg-purple-50 dark:hover:bg-purple-900/10 transition-colors">
                                 <td className="px-6 py-4 text-gray-500 dark:text-gray-400 font-mono text-[10px] font-bold whitespace-nowrap">{new Date(log.timestamp).toLocaleDateString('es-CL')} <br/> {new Date(log.timestamp).toLocaleTimeString('es-CL')}</td>

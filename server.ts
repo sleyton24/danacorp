@@ -21,6 +21,7 @@ import { saldosDePlan } from './planPagos';
 // Misma función de precio que usa Unit Detail: el backend recalcula precio_venta cuando es
 // él quien decide el descuento (solicitudes de descuento), y tiene que dar el mismo número.
 import { calcResumenUnidad, descuentoDesdePrecio } from './src/utils/pricingUtils';
+import { normalizarCanalRegistro, canalRegistroInvalido, CANALES_REGISTRO } from './src/utils/canalRegistro';
 import {
   CAMPOS_PROGRAMA, unidadDesdeFila, validarCambioVinculos, unidadesALiberar, vinculosCambiaron,
   normalizarPrograma, diferencias, motivosNoLimpio, planificarReimportacion,
@@ -280,6 +281,7 @@ async function buildAppStateFromTables(): Promise<Record<string, unknown> | null
       email: c.email, telefono: c.telefono, direccion: c.direccion,
       ciudad: c.ciudad, comuna: c.comuna, region: c.region,
       ejecutivoId: c.ejecutivo_id, estado: c.estado, fechaRegistro: c.fecha_registro,
+      canalRegistro: c.canal_registro ?? undefined,
       representanteNombre: c.representante_nombre, representanteRut: c.representante_rut,
       representanteNacionalidad: c.representante_nacionalidad, representanteEmail: c.representante_email,
       representanteTelefono: c.representante_telefono, representanteDireccion: c.representante_direccion,
@@ -1830,7 +1832,10 @@ async function createAuditLog(
       INSERT INTO audit_logs (id, user_id, user_name, user_role, action, entity_type, entity_id, description, ip_address)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(crypto.randomUUID(), userId, userName, userRole, action, entityType, entityId, description, ipAddress || null);
-  } catch { /* silencioso — no romper la operación principal */ }
+  } catch (err) {
+    // No rompe la operación principal, pero deja rastro: una bitácora que falla en silencio no se detecta.
+    console.error('[createAuditLog]', action, entityType, entityId, err);
+  }
 }
 
 // Helper: Get project discount config — real table first, fall back to app_state blob
@@ -2535,7 +2540,7 @@ app.get('/api/audit-logs', requireAuth, requireRole('Admin', 'Supervisor'), asyn
   if (entityId) { sql += ' AND entity_id = ?'; params.push(entityId); }
   if (filterUserId) { sql += ' AND user_id = ?'; params.push(filterUserId); }
   sql += ' ORDER BY created_at DESC LIMIT ?';
-  params.push(parseInt(limit) || 100);
+  params.push(Math.min(Math.max(parseInt(limit) || 100, 1), 1000));
   res.json(await db.prepare(sql).all(...params));
 });
 
@@ -2956,6 +2961,7 @@ app.get('/api/clients', requireAuth, async (req, res) => {
     ejecutivoId: r.ejecutivo_id,
     estado: r.estado,
     fechaRegistro: r.fecha_registro,
+    canalRegistro: (r.canal_registro as string | null) ?? undefined,
     historial: JSON.parse((r.historial as string) || '[]'),
     documents: JSON.parse((r.documents as string) || '[]'),
     representanteNombre: r.representante_nombre,
@@ -2971,10 +2977,18 @@ app.post('/api/clients', requireAuth, requireRole('Admin', 'JefeSala', 'Supervis
   const body = req.body as Record<string, unknown>;
   const now = new Date().toISOString();
   const id = (body.id as string | undefined) || crypto.randomUUID();
+  // El canal es obligatorio en la UI (Cotizador y ficha). Acá solo se rechaza un valor
+  // inválido: createClient() del frontend se traga los errores, así que exigirlo en el
+  // backend haría perder en silencio el cliente de una pestaña con el build anterior.
+  if (canalRegistroInvalido(body.canalRegistro)) {
+    res.status(400).json({ error: `Canal de registro inválido. Valores permitidos: ${CANALES_REGISTRO.join(', ')}.` });
+    return;
+  }
+  const canalRegistro = normalizarCanalRegistro(body.canalRegistro);
   await auditProjectAccess(req, body.projectId as string | undefined, 'POST /api/clients');
-  await db.prepare(`INSERT INTO clients (id, project_id, tipo_persona, nombre, rut, nacionalidad, profesion, sueldo_range, fecha_nacimiento, email, telefono, direccion, ciudad, comuna, region, ejecutivo_id, estado, fecha_registro, representante_nombre, representante_rut, representante_nacionalidad, representante_email, representante_telefono, representante_direccion, historial, documents, created_at, updated_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    ON CONFLICT(id) DO UPDATE SET nombre = excluded.nombre, rut = excluded.rut, email = excluded.email, telefono = excluded.telefono, estado = excluded.estado, ejecutivo_id = excluded.ejecutivo_id, historial = excluded.historial, documents = excluded.documents, updated_at = excluded.updated_at`)
+  await db.prepare(`INSERT INTO clients (id, project_id, tipo_persona, nombre, rut, nacionalidad, profesion, sueldo_range, fecha_nacimiento, email, telefono, direccion, ciudad, comuna, region, ejecutivo_id, estado, fecha_registro, representante_nombre, representante_rut, representante_nacionalidad, representante_email, representante_telefono, representante_direccion, historial, documents, created_at, updated_at, canal_registro)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET nombre = excluded.nombre, rut = excluded.rut, email = excluded.email, telefono = excluded.telefono, estado = excluded.estado, ejecutivo_id = excluded.ejecutivo_id, historial = excluded.historial, documents = excluded.documents, canal_registro = COALESCE(excluded.canal_registro, clients.canal_registro), updated_at = excluded.updated_at`)
     .run(
       id, (body.projectId as string | undefined) || '',
       (body.tipoPersona as string | undefined) || 'Natural',
@@ -2991,9 +3005,9 @@ app.post('/api/clients', requireAuth, requireRole('Admin', 'JefeSala', 'Supervis
       (body.representanteNacionalidad as string | undefined) ?? null, (body.representanteEmail as string | undefined) ?? null,
       (body.representanteTelefono as string | undefined) ?? null, (body.representanteDireccion as string | undefined) ?? null,
       JSON.stringify(body.historial || []), JSON.stringify(body.documents || []),
-      now, now
+      now, now, canalRegistro
     );
-  res.json({ id, ...body });
+  res.json({ id, ...body, canalRegistro: canalRegistro ?? undefined });
 });
 
 app.patch('/api/clients/:id', requireAuth, requireRole('Admin', 'JefeSala', 'Supervisor', 'Ventas'), bloquearSiTerminado(desdeTabla('clients')), async (req, res) => {
@@ -3009,12 +3023,18 @@ app.patch('/api/clients/:id', requireAuth, requireRole('Admin', 'JefeSala', 'Sup
     res.status(403).json({ error: 'No puedes editar clientes de otro ejecutivo' });
     return;
   }
+  if (canalRegistroInvalido(body.canalRegistro)) {
+    res.status(400).json({ error: `Canal de registro inválido. Valores permitidos: ${CANALES_REGISTRO.join(', ')}.` });
+    return;
+  }
 
+  // Un canal ausente o vacío no borra el que ya tiene: la ficha manda el cliente entero
+  // y los clientes antiguos llegan sin el campo.
   await db.prepare(`UPDATE clients SET tipo_persona = ?, nombre = ?, rut = ?, nacionalidad = ?, profesion = ?, sueldo_range = ?,
     fecha_nacimiento = ?, email = ?, telefono = ?, direccion = ?, ciudad = ?, comuna = ?, region = ?,
     ejecutivo_id = ?, estado = ?, representante_nombre = ?, representante_rut = ?,
     representante_nacionalidad = ?, representante_email = ?, representante_telefono = ?,
-    representante_direccion = ?, historial = ?, documents = ?, updated_at = ? WHERE id = ?`)
+    representante_direccion = ?, historial = ?, documents = ?, canal_registro = ?, updated_at = ? WHERE id = ?`)
     .run(
       (body.tipoPersona as string | undefined) ?? existing.tipo_persona,
       (body.nombre as string | undefined) ?? existing.nombre,
@@ -3039,6 +3059,7 @@ app.patch('/api/clients/:id', requireAuth, requireRole('Admin', 'JefeSala', 'Sup
       (body.representanteDireccion as string | undefined) ?? existing.representante_direccion,
       body.historial ? JSON.stringify(body.historial) : existing.historial as string,
       body.documents ? JSON.stringify(body.documents) : existing.documents as string,
+      normalizarCanalRegistro(body.canalRegistro) ?? existing.canal_registro ?? null,
       now, req.params.id
     );
   res.json({ ok: true });
@@ -3109,7 +3130,9 @@ app.post('/api/clients/bulk-import', requireAuth, requireRole('Admin', 'JefeSala
   }
   await auditProjectAccess(req, projectId, 'POST /api/clients/bulk-import');
 
-  const results = { success: 0, errors: [] as string[] };
+  // importedIds: el frontend agrega a la lista solo lo que realmente entró, no las filas
+  // rechazadas (antes las sumaba todas y además las re-POSTeaba una por una).
+  const results = { success: 0, errors: [] as string[], importedIds: [] as string[] };
   const now = new Date().toISOString();
 
   // Import best-effort por fila: cada INSERT es independiente (sin transacción única)
@@ -3123,17 +3146,23 @@ app.post('/api/clients/bulk-import', requireAuth, requireRole('Admin', 'JefeSala
         results.errors.push(`Fila ${idx + 2}: nombre requerido`);
         continue;
       }
+      const canalRegistro = normalizarCanalRegistro(c.canalRegistro);
+      if (!canalRegistro) {
+        results.errors.push(`Fila ${idx + 2}: canal de registro requerido (${CANALES_REGISTRO.join(' o ')})`);
+        continue;
+      }
       const id = (c.id as string | undefined) || crypto.randomUUID();
-      await db.prepare(`
+      const ins = await db.prepare(`
         INSERT INTO clients (
           id, project_id, tipo_persona, nombre, rut,
           email, telefono, direccion, ciudad, comuna,
           region, profesion, sueldo_range, fecha_nacimiento,
           nacionalidad, representante_nombre, representante_rut,
-          estado, fecha_registro, historial, documents, created_at, updated_at
+          estado, fecha_registro, historial, documents, created_at, updated_at,
+          canal_registro
         ) VALUES (
           ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-          ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+          ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
         )
         ON CONFLICT (id) DO NOTHING
       `).run(
@@ -3157,9 +3186,15 @@ app.post('/api/clients/bulk-import', requireAuth, requireRole('Admin', 'JefeSala
         now,
         JSON.stringify(c.historial || []),
         JSON.stringify(c.documents || []),
-        now, now
+        now, now,
+        canalRegistro
       );
+      if (ins.changes === 0) {
+        results.errors.push(`Fila ${idx + 2}: ya existía un cliente con ese id`);
+        continue;
+      }
       results.success++;
+      results.importedIds.push(id);
     } catch (err) {
       results.errors.push(`Fila ${idx + 2}: ${(err as Error).message}`);
     }
@@ -4423,6 +4458,8 @@ if (isMain) {
     try {
       await ping();
       await db.prepare(`ALTER TABLE quotation_drafts ADD COLUMN IF NOT EXISTS pdf_path TEXT`).run();
+      // Canal de registro del prospecto ('Web' | 'Sala de Ventas'). NULL = cliente anterior al campo.
+      await db.prepare(`ALTER TABLE clients ADD COLUMN IF NOT EXISTS canal_registro TEXT`).run();
       await db.prepare(`ALTER TABLE units ADD COLUMN IF NOT EXISTS precio_lista_original REAL`).run();
       await db.prepare(`ALTER TABLE units ADD COLUMN IF NOT EXISTS descuento_cliente NUMERIC(5,2)`).run();
       await db.prepare(`ALTER TABLE units ADD COLUMN IF NOT EXISTS ejecutivo_id TEXT`).run();
