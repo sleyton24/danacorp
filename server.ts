@@ -90,7 +90,8 @@ const passwordChangeLimiter = rateLimit({
 async function upsertUnit(u: Record<string, unknown>, stableId: string, now: string) {
   await db.prepare(`INSERT INTO units (id, project_id, type, numero, estado, superficie, terraza, orientacion, piso, dormitorios, banos, gasto_comun, gastos_operacionales, gastos_notariales, gastos_conservador, bodegas, estacionamientos, cliente_id, asignado_por, fecha_asignacion, precio_lista, precio_venta, pie, pie_forma_pago, pie_cuotas, bono_descuento, reserva_monto, reserva_forma_pago, reserva_cuotas, credito_hipotecario, tasa_financiamiento, total_pagado, saldo_por_pagar, canal_venta, intermediario, banco, notaria, repertorio, fecha_reserva, fecha_promesa, fecha_solicitud_credito, fecha_aprobacion_credito, fecha_escritura, fecha_termino_pago, fecha_alzamiento, fecha_entrega, fecha_pago, factura_numero, factura_fecha, recepcion_municipal_numero, recepcion_municipal_fecha, cbr_fojas, cbr_numero, cbr_ano, plan_pagos, observaciones, documents, descuento_pct, descuento_pendiente, descuento_solicitud_id, aplica_bono_pie, dia_pago, promesa_pct, cuotas_pct, escritura_pct, credito_pct, promesa_on, cuotas_on, escritura_on, extras, created_at, updated_at)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    ON CONFLICT(id) DO UPDATE SET estado = excluded.estado, precio_venta = excluded.precio_venta, cliente_id = excluded.cliente_id, asignado_por = excluded.asignado_por, fecha_asignacion = excluded.fecha_asignacion, descuento_pct = excluded.descuento_pct, descuento_pendiente = excluded.descuento_pendiente, descuento_solicitud_id = excluded.descuento_solicitud_id, updated_at = excluded.updated_at`
+    ON CONFLICT(id) DO UPDATE SET estado = excluded.estado, precio_venta = excluded.precio_venta, cliente_id = excluded.cliente_id, asignado_por = excluded.asignado_por, fecha_asignacion = excluded.fecha_asignacion, descuento_pct = excluded.descuento_pct, descuento_pendiente = excluded.descuento_pendiente, descuento_solicitud_id = excluded.descuento_solicitud_id, updated_at = excluded.updated_at
+    WHERE units.project_id = excluded.project_id`
   ).run(
     stableId, (u.projectId as string | undefined) || '',
     (u.type as string | undefined) || 'Departamento',
@@ -3449,6 +3450,11 @@ app.post('/api/units', requireAuth, requireRole('Admin'), bloquearSiTerminado(de
   const now = new Date().toISOString();
   const id = (body.id as string | undefined) || crypto.randomUUID();
   await auditProjectAccess(req, body.projectId as string | undefined, 'POST /api/units');
+  // Nunca pisar una unidad de otro proyecto con el mismo id (incidente 03-11: ids new-N repetidos).
+  const existente = await db.prepare('SELECT project_id FROM units WHERE id = ?').get(id) as { project_id: string } | undefined;
+  if (existente && existente.project_id !== ((body.projectId as string | undefined) || '')) {
+    res.status(409).json({ error: 'El id de unidad ya existe en otro proyecto' }); return;
+  }
   await upsertUnit(body, id, now);
   res.json({ id, ...body });
 });
@@ -4616,7 +4622,7 @@ if (isMain) {
       await checkAprobacionesReservaVencidas();
       setInterval(() => { void checkReservasVencidas(); }, 60 * 60 * 1000);
       setInterval(() => { void checkAprobacionesReservaVencidas(); }, 60 * 60 * 1000);
-      const server = app.listen(PORT, () => {
+      const server = app.listen(PORT, '127.0.0.1', () => {
         console.log(`\n[DanaWorks Server] ✓ Escuchando en http://localhost:${PORT}`);
         console.log(`[DanaWorks Server] ✓ BD: PostgreSQL/${process.env.PGDATABASE || 'danacorp'}`);
         console.log(`[DanaWorks Server] ✓ CORS: ${FRONTEND_URL}\n`);
