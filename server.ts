@@ -22,6 +22,7 @@ import { saldosDePlan } from './planPagos';
 // él quien decide el descuento (solicitudes de descuento), y tiene que dar el mismo número.
 import { calcResumenUnidad, descuentoDesdePrecio } from './src/utils/pricingUtils';
 import { normalizarCanalRegistro, canalRegistroInvalido, CANALES_REGISTRO } from './src/utils/canalRegistro';
+import { mountLeadsAmunategui } from './leadsAmunategui';
 import {
   CAMPOS_PROGRAMA, unidadDesdeFila, validarCambioVinculos, unidadesALiberar, vinculosCambiaron,
   normalizarPrograma, diferencias, motivosNoLimpio, planificarReimportacion,
@@ -57,10 +58,16 @@ const UPLOADS_DIR = process.env.UPLOADS_DIR || path.join(__dirname, 'uploads');
 // el reverse proxy / Vite manejan la app). En prod conviene afinar CSP.
 app.use(helmet({ contentSecurityPolicy: false }));
 
+app.use(express.json({ limit: '10mb' }));
+
+// Receptor público del landing Amunátegui 253. Se monta ANTES del cors() global
+// (y después de express.json) para parsear el body y para que el preflight de
+// danacorp.cl no lo trague la política de la app interna.
+mountLeadsAmunategui(app);
+
 // CORS: en producción solo FRONTEND_URL; en dev se permiten los puertos locales de Vite.
 const corsOrigins = IS_PROD ? [FRONTEND_URL] : [FRONTEND_URL, 'http://localhost:3000', 'http://localhost:5173'];
 app.use(cors({ origin: corsOrigins, credentials: true }));
-app.use(express.json({ limit: '10mb' }));
 
 // Rate limit para el login: frena fuerza bruta (10 intentos / 15 min por IP).
 const loginLimiter = rateLimit({
