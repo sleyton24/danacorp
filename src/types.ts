@@ -89,6 +89,10 @@ export interface User {
   avatar?: string;
   assignedProjectIds?: string[];
   passwordTemporal?: boolean;
+  /** Entra al turno de leads web (lo marca un Admin en Admin · Perfiles). Default false. */
+  recibeLeads?: boolean;
+  /** false = cuenta desactivada (no puede iniciar sesión ni recibir leads). */
+  activo?: boolean;
 }
 
 export interface AuditLogEntry {

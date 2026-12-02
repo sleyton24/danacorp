@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { RealEstateUnit, Client, PaymentItem, User, PaymentPlan, OcupacionEntry, PriceHistoryEntry } from '../types';
+import { ejecutivosParaUnidad } from '../utils/ejecutivos';
 import {
   ordenarPorVencimiento, fechaCuota, DIA_PAGO_DEFAULT, normalizarDiaPago,
   type OrdenVencimiento,
@@ -611,11 +612,11 @@ export const UnitDetail: React.FC<UnitDetailProps> = ({
   const canEditEjecutivo = currentUser.role !== 'Ventas' && currentUser.role !== 'Lectura';
   // FIX 3: vendedores del proyecto. Filtra por rol Ventas + proyecto asignado;
   // si ninguno coincide (o no hay info de proyecto), cae a TODOS los Ventas como fallback.
-  const projectVendors = useMemo(() => {
-    const ventas = users.filter(u => u.role === 'Ventas');
-    const matching = ventas.filter(u => u.assignedProjectIds?.includes(unit.projectId));
-    return matching.length > 0 ? matching : ventas;
-  }, [users, unit.projectId]);
+  // Ventas + quienes reciben leads (ver utils/ejecutivos.ts); el ya asignado siempre aparece.
+  const projectVendors = useMemo(
+    () => ejecutivosParaUnidad(users, unit.projectId, formData.ejecutivoId),
+    [users, unit.projectId, formData.ejecutivoId],
+  );
   const ejecutivoActualNombre = useMemo(() => {
     const found = users.find(u => u.id === formData.ejecutivoId);
     return found?.name || formData.asignadoPor || '';

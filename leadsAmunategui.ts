@@ -6,7 +6,16 @@
 import type { Express, NextFunction, Request, Response } from 'express';
 import cors from 'cors';
 import rateLimit from 'express-rate-limit';
-import { db } from './db';
+import { db, withTx, type Db } from './db';
+import {
+  elegirEjecutivoPorTurno,
+  entradaHistorialAsignacion,
+  agregarAlHistorial,
+  notificarAsignacionesEnApp,
+  enviarCorreosAsignacion,
+  ensureLeadAssignmentSchema,
+  type Ejecutivo,
+} from './leadAssignment';
 import { formatRut, isValidRut, limpiarRut } from './src/utils/rut';
 
 export const AMU_253_PROJECT_ID = 'a37e9b84-2440-4d80-802a-ab51ec5c472a';
@@ -166,11 +175,12 @@ type ClientRow = {
   historial: string | null;
   email: string | null;
   telefono: string | null;
+  ejecutivo_id: string | null;
 };
 
-async function buscarClienteDuplicado(email: string, rutNorm: string): Promise<ClientRow | undefined> {
-  const rows = await db.prepare(
-    `SELECT id, historial, email, telefono
+async function buscarClienteDuplicado(exec: Db, email: string, rutNorm: string): Promise<ClientRow | undefined> {
+  const rows = await exec.prepare(
+    `SELECT id, historial, email, telefono, ejecutivo_id
        FROM clients
       WHERE project_id = ?
         AND (
@@ -198,7 +208,7 @@ function appendHistorial(existing: string | null, entrada: Record<string, unknow
   return JSON.stringify(arr);
 }
 
-export type LeadPersistido = { id: string; clientId: string; duplicate: boolean };
+export type LeadPersistido = { id: string; clientId: string; duplicate: boolean; ejecutivoId: string | null };
 
 export async function persistirLeadAmunategui(
   lead: LeadValidado,
@@ -212,10 +222,10 @@ export async function persistirLeadAmunategui(
   }
 
   const now = new Date().toISOString();
-  const existente = await buscarClienteDuplicado(lead.email, lead.rutNorm);
   const leadId = crypto.randomUUID();
-  let clientId: string;
+  let clientId = '';
   let duplicate = false;
+  let ejecutivo: Ejecutivo | null = null;
 
   const historialEntrada = {
     tipo: 'lead_web',
@@ -225,74 +235,116 @@ export async function persistirLeadAmunategui(
     at: now,
   };
 
-  if (existente) {
-    duplicate = true;
-    clientId = existente.id;
-    const historial = appendHistorial(existente.historial, historialEntrada);
-    // Completa email/teléfono solo si el cliente existente los tiene vacíos.
-    const email = (existente.email || '').trim() ? existente.email : lead.email;
-    const telefono = (existente.telefono || '').trim() ? existente.telefono : lead.telefono;
-    await db.prepare(
-      `UPDATE clients
-          SET historial = ?,
-              email = ?,
-              telefono = ?,
-              sueldo_range = COALESCE(sueldo_range, ?),
-              canal_registro = COALESCE(canal_registro, ?),
-              updated_at = ?
-        WHERE id = ?`,
-    ).run(historial, email, telefono, lead.rangoRenta, CANAL_WEB_AMUNATEGUI, now, clientId);
-  } else {
-    clientId = crypto.randomUUID();
-    await db.prepare(
-      `INSERT INTO clients (
-          id, project_id, tipo_persona, nombre, rut, sueldo_range, email, telefono,
-          estado, fecha_registro, canal_registro, historial, documents, created_at, updated_at
-        ) VALUES (?, ?, 'Natural', ?, ?, ?, ?, ?, 'Activo', ?, ?, ?, '[]', ?, ?)`,
+  // Todo el guardado va en UNA transacción: el turno de leads toma un lock por proyecto
+  // (pg_advisory_xact_lock) que se suelta recién al COMMIT, así dos formularios casi
+  // simultáneos no le asignan el mismo ejecutivo por leer la misma carga.
+  await withTx(async (tx) => {
+    const existente = await buscarClienteDuplicado(tx, lead.email, lead.rutNorm);
+
+    if (existente) {
+      duplicate = true;
+      clientId = existente.id;
+      let historial = appendHistorial(existente.historial, historialEntrada);
+      // Si el cliente repetido ya tiene ejecutivo, se queda con él. Si no, le toca turno.
+      let ejecutivoId = existente.ejecutivo_id && existente.ejecutivo_id.trim() ? existente.ejecutivo_id : null;
+      if (!ejecutivoId) {
+        ejecutivo = await elegirEjecutivoPorTurno(tx, AMU_253_PROJECT_ID);
+        if (ejecutivo) {
+          ejecutivoId = ejecutivo.id;
+          historial = agregarAlHistorial(historial, entradaHistorialAsignacion(ejecutivo));
+        }
+      }
+      // Completa email/teléfono solo si el cliente existente los tiene vacíos.
+      const email = (existente.email || '').trim() ? existente.email : lead.email;
+      const telefono = (existente.telefono || '').trim() ? existente.telefono : lead.telefono;
+      await tx.prepare(
+        `UPDATE clients
+            SET historial = ?,
+                email = ?,
+                telefono = ?,
+                sueldo_range = COALESCE(sueldo_range, ?),
+                canal_registro = COALESCE(canal_registro, ?),
+                ejecutivo_id = ?,
+                updated_at = ?
+          WHERE id = ?`,
+      ).run(historial, email, telefono, lead.rangoRenta, CANAL_WEB_AMUNATEGUI, ejecutivoId, now, clientId);
+    } else {
+      clientId = crypto.randomUUID();
+      ejecutivo = await elegirEjecutivoPorTurno(tx, AMU_253_PROJECT_ID);
+      const historial = ejecutivo
+        ? JSON.stringify([historialEntrada, entradaHistorialAsignacion(ejecutivo)])
+        : JSON.stringify([historialEntrada]);
+      await tx.prepare(
+        `INSERT INTO clients (
+            id, project_id, tipo_persona, nombre, rut, sueldo_range, email, telefono,
+            ejecutivo_id, estado, fecha_registro, canal_registro, historial, documents, created_at, updated_at
+          ) VALUES (?, ?, 'Natural', ?, ?, ?, ?, ?, ?, 'Activo', ?, ?, ?, '[]', ?, ?)`,
+      ).run(
+        clientId,
+        AMU_253_PROJECT_ID,
+        lead.nombre,
+        lead.rut,
+        lead.rangoRenta,
+        lead.email,
+        lead.telefono,
+        ejecutivo?.id ?? null,
+        now,
+        CANAL_WEB_AMUNATEGUI,
+        historial,
+        now,
+        now,
+      );
+    }
+
+    await tx.prepare(
+      `INSERT INTO leads_web (
+          id, project_id, client_id, origen, nombre, email, telefono, rut,
+          tipologia, rango_renta, mensaje, consentimiento, ip, user_agent, created_at
+        ) VALUES (?, ?, ?, 'amunategui253', ?, ?, ?, ?, ?, ?, ?, TRUE, ?, ?, ?)`,
     ).run(
-      clientId,
+      leadId,
       AMU_253_PROJECT_ID,
+      clientId,
       lead.nombre,
-      lead.rut,
-      lead.rangoRenta,
       lead.email,
       lead.telefono,
-      now,
-      CANAL_WEB_AMUNATEGUI,
-      JSON.stringify([historialEntrada]),
-      now,
+      lead.rut,
+      lead.tipologia,
+      lead.rangoRenta,
+      lead.mensaje,
+      meta.ip,
+      meta.userAgent,
       now,
     );
+  });
+
+  // Avisos DESPUÉS del commit: ninguno puede hacer fallar ni perder el lead.
+  // (TS no ve la asignación hecha dentro del callback de withTx, de ahí el cast.)
+  const asignadoA = ejecutivo as Ejecutivo | null;
+  await maybeNotifyLead(lead, { clientId, duplicate, leadId, ejecutivoNombre: asignadoA?.name ?? null });
+  if (asignadoA) {
+    const asignacion = {
+      ejecutivo: asignadoA,
+      clientId,
+      nombre: lead.nombre,
+      proyectoId: AMU_253_PROJECT_ID,
+      proyecto: project.nombre,
+      email: lead.email,
+      telefono: lead.telefono,
+      rut: lead.rut,
+      tipologia: lead.tipologia,
+      mensaje: lead.mensaje,
+      canal: 'Web (formulario)',
+    };
+    await notificarAsignacionesEnApp([asignacion]);
+    await enviarCorreosAsignacion([asignacion]);
   }
-
-  await db.prepare(
-    `INSERT INTO leads_web (
-        id, project_id, client_id, origen, nombre, email, telefono, rut,
-        tipologia, rango_renta, mensaje, consentimiento, ip, user_agent, created_at
-      ) VALUES (?, ?, ?, 'amunategui253', ?, ?, ?, ?, ?, ?, ?, TRUE, ?, ?, ?)`,
-  ).run(
-    leadId,
-    AMU_253_PROJECT_ID,
-    clientId,
-    lead.nombre,
-    lead.email,
-    lead.telefono,
-    lead.rut,
-    lead.tipologia,
-    lead.rangoRenta,
-    lead.mensaje,
-    meta.ip,
-    meta.userAgent,
-    now,
-  );
-
-  await maybeNotifyLead(lead, { clientId, duplicate, leadId });
-  return { id: leadId, clientId, duplicate };
+  return { id: leadId, clientId, duplicate, ejecutivoId: asignadoA?.id ?? null };
 }
 
 async function maybeNotifyLead(
   lead: LeadValidado,
-  info: { clientId: string; duplicate: boolean; leadId: string },
+  info: { clientId: string; duplicate: boolean; leadId: string; ejecutivoNombre?: string | null },
 ): Promise<void> {
   // Desactivado por defecto. No envía nada a menos que LEADS_NOTIFY_ENABLED=true
   // y haya SMTP configurado. El destinatario por defecto es ventasam253@danacorp.cl.
@@ -327,6 +379,7 @@ async function maybeNotifyLead(
         `Mensaje: ${lead.mensaje || '-'}`,
         `Cliente: ${info.clientId}${info.duplicate ? ' (ya existía)' : ''}`,
         `Lead: ${info.leadId}`,
+        `Ejecutivo asignado: ${info.ejecutivoNombre || '(sin asignar)'}`,
       ].join('\n'),
     });
   } catch (err) {
@@ -379,6 +432,9 @@ export function mountLeadsAmunategui(app: Express): void {
 
   const handleLead = async (req: Request, res: Response): Promise<void> => {
     await ensureLeadsWebSchema();
+    await ensureLeadAssignmentSchema().catch((err) => {
+      console.error('[reparto-leads] no se pudo asegurar users.recibe_leads:', (err as Error).message);
+    });
     const body = (req.body || {}) as LeadAmunateguiBody;
 
     if (honeypotLleno(body)) {

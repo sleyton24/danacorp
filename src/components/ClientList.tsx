@@ -13,6 +13,7 @@ import {
 import { formatRut, isValidRut } from '../utils/rut';
 import { cargarXlsx, descargarXlsx } from '../utils/xlsxDescarga';
 import { CANALES_REGISTRO, CANAL_SIN_REGISTRAR, normalizarCanalRegistro, type CanalRegistro } from '../utils/canalRegistro';
+import { opcionesReasignacion } from '../utils/ejecutivos';
 
 interface ClientListProps {
   clients: Client[];
@@ -305,12 +306,15 @@ export const ClientList: React.FC<ClientListProps> = ({
         showToast?.(err.error || 'Error en la importación masiva', 'error');
         return;
       }
-      const result = await res.json() as { success: number; errors: string[]; importedIds?: string[] };
+      const result = await res.json() as { success: number; errors: string[]; importedIds?: string[]; ejecutivoPorCliente?: Record<string, string> };
 
       // Solo se agregan a la lista los que el servidor aceptó; las filas rechazadas
       // (p. ej. sin canal de registro) no deben aparecer como cargadas.
       const aceptados = new Set(result.importedIds ?? []);
-      bulkParsedClients.filter(c => aceptados.has(c.id)).forEach(c => onAddClient(c));
+      // El servidor reparte los de canal Web entre los ejecutivos: se respeta lo que asignó
+      // (no se muestran ni se re-guardan como "sin asignar").
+      bulkParsedClients.filter(c => aceptados.has(c.id)).forEach(c =>
+        onAddClient({ ...c, ejecutivoId: result.ejecutivoPorCliente?.[c.id] ?? c.ejecutivoId }));
 
       setBulkParsedClients([]);
       setIsBulkModalOpen(false);
@@ -409,6 +413,27 @@ export const ClientList: React.FC<ClientListProps> = ({
         showToast?.('Error al guardar cliente', 'error');
       }
     }
+  };
+
+  // ── Ejecutivo del cliente (reparto de leads web) ──────────────────────────────
+  // Admin / JefeSala / Supervisor pueden reasignar; el resto solo ve el nombre.
+  const puedeReasignar = !isReadOnly && ['Admin', 'JefeSala', 'Supervisor'].includes(currentUser.role);
+  const nombreEjecutivo = (id?: string) =>
+    id ? (users.find(u => u.id === id)?.name ?? 'Usuario desconocido') : 'Sin asignar';
+  /** Usuarios elegibles para el cliente: activos, no de solo lectura y con acceso a su proyecto. */
+  const opcionesEjecutivo = (client: Client) => opcionesReasignacion(users, client);
+  const handleReasignar = (client: Client, ejecutivoId: string) => {
+    if (!puedeReasignar || ejecutivoId === client.ejecutivoId) return;
+    onUpdateClient({
+      ...client,
+      ejecutivoId,
+      historial: [...(client.historial || []), {
+        fecha: new Date().toLocaleDateString('es-CL'),
+        tipo: 'Nota',
+        descripcion: `Ejecutivo reasignado a ${nombreEjecutivo(ejecutivoId)}`,
+        usuario: currentUser.name,
+      }],
+    });
   };
 
   const handleToggleMenu = (clientId: string) => {
@@ -531,6 +556,7 @@ export const ClientList: React.FC<ClientListProps> = ({
               <tr className="text-[10px] font-black text-gray-400 uppercase tracking-widest">
                 <th className="px-6 py-4">Cliente</th>
                 <th className="px-6 py-4">Contacto</th>
+                <th className="px-6 py-4">Ejecutivo</th>
                 <th className="px-6 py-4 text-center">Estado Comercial</th>
                 <th className="px-6 py-4">Unidades</th>
                 <th className="px-6 py-4 text-right">Acciones</th>
@@ -538,7 +564,7 @@ export const ClientList: React.FC<ClientListProps> = ({
             </thead>
             <tbody className="divide-y divide-gray-50">
               {sortedClients.length === 0 ? (
-                <tr><td colSpan={5} className="px-6 py-12 text-center text-gray-400 italic">No se encontraron clientes para mostrar.</td></tr>
+                <tr><td colSpan={6} className="px-6 py-12 text-center text-gray-400 italic">No se encontraron clientes para mostrar.</td></tr>
               ) : sortedClients.map(client => {
                 const clientUnits = getDirectClientAssets(client.id);
                 const isExpanded = expandedClientId === client.id;
@@ -563,6 +589,32 @@ export const ClientList: React.FC<ClientListProps> = ({
                           <div className="flex items-center gap-1.5 text-gray-600 text-[11px] font-medium"><Mail className="w-3.5 h-3.5 text-gray-400" /> {client.email}</div>
                           <div className="flex items-center gap-1.5 text-gray-600 text-[11px] font-medium"><Phone className="w-3.5 h-3.5 text-gray-400" /> {client.telefono}</div>
                         </div>
+                      </td>
+                      <td className="px-6 py-4">
+                        {puedeReasignar ? (
+                          <select
+                            aria-label={`Ejecutivo de ${client.nombre}`}
+                            value={client.ejecutivoId || ''}
+                            onChange={e => e.target.value && handleReasignar(client, e.target.value)}
+                            className={`w-full max-w-[11rem] px-2 py-1 border rounded-lg text-xs font-semibold outline-none focus:ring-2 focus:ring-blue-100 bg-white ${client.ejecutivoId ? 'border-gray-200 text-gray-700' : 'border-amber-300 text-amber-700'}`}
+                          >
+                            {!client.ejecutivoId && <option value="">Sin asignar</option>}
+                            {opcionesEjecutivo(client).reciben.length > 0 && (
+                              <optgroup label="Reciben leads">
+                                {opcionesEjecutivo(client).reciben.map(u => <option key={u.id} value={u.id}>{u.name}</option>)}
+                              </optgroup>
+                            )}
+                            {opcionesEjecutivo(client).otros.length > 0 && (
+                              <optgroup label="Otros usuarios">
+                                {opcionesEjecutivo(client).otros.map(u => <option key={u.id} value={u.id}>{u.name}</option>)}
+                              </optgroup>
+                            )}
+                          </select>
+                        ) : (
+                          <span className={`text-xs font-semibold ${client.ejecutivoId ? 'text-gray-700' : 'text-gray-300 italic'}`}>
+                            {nombreEjecutivo(client.ejecutivoId)}
+                          </span>
+                        )}
                       </td>
                       <td className="px-6 py-4 text-center">
                         <span className={`inline-block px-2 py-0.5 rounded text-[10px] font-bold uppercase tracking-tight ${getStatusStyle(client.estado)}`}>
@@ -645,7 +697,7 @@ export const ClientList: React.FC<ClientListProps> = ({
                     
                     {isExpanded && (
                       <tr className="bg-white">
-                        <td colSpan={5} className="px-4 py-6 md:px-8 md:py-8 border-b border-blue-100/50">
+                        <td colSpan={6} className="px-4 py-6 md:px-8 md:py-8 border-b border-blue-100/50">
                           <div className="grid grid-cols-1 xl:grid-cols-3 gap-8">
                             <div className="space-y-6">
                               <div>

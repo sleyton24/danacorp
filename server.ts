@@ -24,6 +24,12 @@ import { calcResumenUnidad, descuentoDesdePrecio } from './src/utils/pricingUtil
 import { normalizarCanalRegistro, canalRegistroInvalido, CANALES_REGISTRO } from './src/utils/canalRegistro';
 import { mountLeadsAmunategui } from './leadsAmunategui';
 import {
+  ensureLeadAssignmentSchema, esCanalConTurno, elegirEjecutivoPorTurno,
+  entradaHistorialAsignacion, agregarAlHistorial,
+  notificarAsignacionesEnApp, enviarCorreosAsignacion,
+  type Ejecutivo, type AsignacionLead,
+} from './leadAssignment';
+import {
   CAMPOS_PROGRAMA, unidadDesdeFila, validarCambioVinculos, unidadesALiberar, vinculosCambiaron,
   normalizarPrograma, diferencias, motivosNoLimpio, planificarReimportacion,
   type UnidadCarga, type FilaReimportacion,
@@ -823,7 +829,7 @@ async function fetchUFExterno(): Promise<{ valor: number; fecha: string } | null
 }
 
 // ── Usuarios (en tabla `users`, con hash bcrypt; seed en scripts/seed-users.ts) ─
-type AppUser = { id: string; name: string; email: string; role: string; company: string; telefono: string; assignedProjectIds: string[]; passwordTemporal: boolean };
+type AppUser = { id: string; name: string; email: string; role: string; company: string; telefono: string; assignedProjectIds: string[]; passwordTemporal: boolean; recibeLeads?: boolean; activo?: boolean };
 
 // Roles válidos del sistema (fuente autoritativa para validar la creación de usuarios).
 const ROLES_VALIDOS = ['Admin', 'Supervisor', 'Ventas', 'Lectura', 'JefeSala'] as const;
@@ -1206,7 +1212,7 @@ app.get('/api/me', requireAuth, async (req, res) => {
 // Lista de usuarios reales (para selectores como el de Ejecutivo). Requiere JWT.
 app.get('/api/users', requireAuth, async (_req, res) => {
   const rows = await db.prepare(
-    'SELECT id, name, email, role, company, telefono, assigned_project_ids, password_temporal FROM users ORDER BY name'
+    'SELECT id, name, email, role, company, telefono, assigned_project_ids, password_temporal, recibe_leads, activo FROM users ORDER BY name'
   ).all() as Record<string, unknown>[];
   res.json(rows.map(r => ({
     id: r.id as string,
@@ -1217,6 +1223,8 @@ app.get('/api/users', requireAuth, async (_req, res) => {
     telefono: (r.telefono as string) ?? '',
     assignedProjectIds: (r.assigned_project_ids as string[]) ?? [],
     passwordTemporal: r.password_temporal === true,
+    recibeLeads: r.recibe_leads === true,
+    activo: r.activo !== false,
   })));
 });
 
@@ -1253,6 +1261,18 @@ app.post('/api/users', requireAuth, requireRole('Admin'), async (req, res) => {
   // restringen por assigned_project_ids. Para JefeSala/Ventas/Lectura, [] es "sin acceso".
   if (role === 'Admin' || role === 'Supervisor') assigned = [];
 
+  // Reparto de leads web: opcional, default false. El rol Lectura (solo ver) no puede recibir leads.
+  let recibeLeads = false;
+  if (body.recibeLeads !== undefined) {
+    if (typeof body.recibeLeads !== 'boolean') {
+      res.status(400).json({ error: 'recibeLeads debe ser verdadero o falso' }); return;
+    }
+    recibeLeads = body.recibeLeads;
+  }
+  if (recibeLeads && role === 'Lectura') {
+    res.status(400).json({ error: 'El rol Lectura no puede recibir leads' }); return;
+  }
+
   // Email duplicado → 409. Verificación explícita (la columna es UNIQUE de todos modos).
   const dup = await db.prepare('SELECT id FROM users WHERE email = ?').get(email) as { id: string } | undefined;
   if (dup) { res.status(409).json({ error: 'Ya existe un usuario con ese correo' }); return; }
@@ -1261,9 +1281,9 @@ app.post('/api/users', requireAuth, requireRole('Admin'), async (req, res) => {
   const hash = await bcrypt.hash(plain, 10);
   const id = crypto.randomUUID();
   await db.prepare(`
-    INSERT INTO users (id, name, email, password_hash, role, company, telefono, assigned_project_ids, activo, password_temporal)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, true, true)
-  `).run(id, name, email, hash, role, company, telefono, JSON.stringify(assigned));
+    INSERT INTO users (id, name, email, password_hash, role, company, telefono, assigned_project_ids, activo, password_temporal, recibe_leads)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, true, true, ?)
+  `).run(id, name, email, hash, role, company, telefono, JSON.stringify(assigned), recibeLeads);
 
   const actorId = (req as AuthenticatedRequest).userId;
   const actor = await getUserById(actorId);
@@ -1271,7 +1291,7 @@ app.post('/api/users', requireAuth, requireRole('Admin'), async (req, res) => {
   createAuditLog(actorId, actor?.name ?? 'Admin', (req as AuthenticatedRequest).userRole,
     'Crear usuario', 'User', id, `Creó al usuario ${name} <${email}> con rol ${role}`, req.ip);
 
-  const user: AppUser = { id, name, email, role, company, telefono, assignedProjectIds: assigned, passwordTemporal: true };
+  const user: AppUser = { id, name, email, role, company, telefono, assignedProjectIds: assigned, passwordTemporal: true, recibeLeads, activo: true };
   res.status(201).json({ user, passwordProvisoria: plain }); // única vez que la clave en claro sale del servidor
 });
 
@@ -1297,7 +1317,7 @@ app.patch('/api/users/:id', requireAuth, requireRole('Admin'), async (req, res) 
   const body = req.body as Record<string, unknown>;
 
   const target = await db.prepare(
-    'SELECT id, name, email, role, company, telefono, assigned_project_ids, password_temporal FROM users WHERE id = ?'
+    'SELECT id, name, email, role, company, telefono, assigned_project_ids, password_temporal, recibe_leads, activo FROM users WHERE id = ?'
   ).get(targetId) as Record<string, unknown> | undefined;
   if (!target) { res.status(404).json({ error: 'Usuario no encontrado' }); return; }
 
@@ -1348,6 +1368,20 @@ app.patch('/api/users/:id', requireAuth, requireRole('Admin'), async (req, res) 
   // Misma regla autoritativa que en POST: Admin y Supervisor operan TODOS los proyectos.
   if (role === 'Admin' || role === 'Supervisor') assigned = [];
 
+  // Reparto de leads web. Si no viene, se conserva. El rol Lectura nunca recibe leads: si
+  // se le cambia el rol a Lectura, la marca se apaga sola.
+  let recibeLeads = target.recibe_leads === true;
+  if (body.recibeLeads !== undefined) {
+    if (typeof body.recibeLeads !== 'boolean') {
+      res.status(400).json({ error: 'recibeLeads debe ser verdadero o falso' }); return;
+    }
+    if (body.recibeLeads && role === 'Lectura') {
+      res.status(400).json({ error: 'El rol Lectura no puede recibir leads' }); return;
+    }
+    recibeLeads = body.recibeLeads;
+  }
+  if (role === 'Lectura') recibeLeads = false;
+
   const identidadCambio = name !== (target.name as string) || email !== (target.email as string);
   if (target.password_temporal === true && identidadCambio) {
     const plain = sugerirPasswordProvisoria(name, email);
@@ -1358,9 +1392,9 @@ app.patch('/api/users/:id', requireAuth, requireRole('Admin'), async (req, res) 
   await db.prepare(`
     UPDATE users
        SET name = ?, email = ?, company = ?, telefono = ?, role = ?,
-           assigned_project_ids = ?, updated_at = now()
+           assigned_project_ids = ?, recibe_leads = ?, updated_at = now()
      WHERE id = ?
-  `).run(name, email, company, telefono, role, JSON.stringify(assigned), targetId);
+  `).run(name, email, company, telefono, role, JSON.stringify(assigned), recibeLeads, targetId);
 
   const cambios: string[] = [];
   if (name !== (target.name as string)) cambios.push(`nombre → ${name}`);
@@ -1371,6 +1405,7 @@ app.patch('/api/users/:id', requireAuth, requireRole('Admin'), async (req, res) 
   if (JSON.stringify(assigned) !== JSON.stringify((target.assigned_project_ids as string[]) ?? [])) {
     cambios.push(`proyectos asignados (${assigned.length})`);
   }
+  if (recibeLeads !== (target.recibe_leads === true)) cambios.push(`recibe leads → ${recibeLeads ? 'sí' : 'no'}`);
 
   const actor = await getUserById(actorId);
   createAuditLog(actorId, actor?.name ?? 'Admin', (req as AuthenticatedRequest).userRole,
@@ -1382,6 +1417,8 @@ app.patch('/api/users/:id', requireAuth, requireRole('Admin'), async (req, res) 
     id: targetId, name, email, role, company, telefono,
     assignedProjectIds: assigned,
     passwordTemporal: target.password_temporal === true,
+    recibeLeads,
+    activo: target.activo !== false,
   };
   res.json({ user });
 });
@@ -2994,11 +3031,14 @@ app.post('/api/clients', requireAuth, requireRole('Admin', 'JefeSala', 'Supervis
   }
   const canalRegistro = normalizarCanalRegistro(body.canalRegistro);
   await auditProjectAccess(req, body.projectId as string | undefined, 'POST /api/clients');
-  await db.prepare(`INSERT INTO clients (id, project_id, tipo_persona, nombre, rut, nacionalidad, profesion, sueldo_range, fecha_nacimiento, email, telefono, direccion, ciudad, comuna, region, ejecutivo_id, estado, fecha_registro, representante_nombre, representante_rut, representante_nacionalidad, representante_email, representante_telefono, representante_direccion, historial, documents, created_at, updated_at, canal_registro)
+  const proyectoId = (body.projectId as string | undefined) || '';
+  const ejecutivoSolicitado = (body.ejecutivoId as string | undefined) || null;
+
+  const guardarCliente = (ex: Db, ejecutivoId: string | null, historial: unknown) => ex.prepare(`INSERT INTO clients (id, project_id, tipo_persona, nombre, rut, nacionalidad, profesion, sueldo_range, fecha_nacimiento, email, telefono, direccion, ciudad, comuna, region, ejecutivo_id, estado, fecha_registro, representante_nombre, representante_rut, representante_nacionalidad, representante_email, representante_telefono, representante_direccion, historial, documents, created_at, updated_at, canal_registro)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    ON CONFLICT(id) DO UPDATE SET nombre = excluded.nombre, rut = excluded.rut, email = excluded.email, telefono = excluded.telefono, estado = excluded.estado, ejecutivo_id = excluded.ejecutivo_id, historial = excluded.historial, documents = excluded.documents, canal_registro = COALESCE(excluded.canal_registro, clients.canal_registro), updated_at = excluded.updated_at`)
+    ON CONFLICT(id) DO UPDATE SET nombre = excluded.nombre, rut = excluded.rut, email = excluded.email, telefono = excluded.telefono, estado = excluded.estado, ejecutivo_id = COALESCE(excluded.ejecutivo_id, clients.ejecutivo_id), historial = excluded.historial, documents = excluded.documents, canal_registro = COALESCE(excluded.canal_registro, clients.canal_registro), updated_at = excluded.updated_at`)
     .run(
-      id, (body.projectId as string | undefined) || '',
+      id, proyectoId,
       (body.tipoPersona as string | undefined) || 'Natural',
       (body.nombre as string | undefined) || '', (body.rut as string | undefined) || '',
       (body.nacionalidad as string | undefined) ?? null, (body.profesion as string | undefined) ?? null,
@@ -3006,16 +3046,48 @@ app.post('/api/clients', requireAuth, requireRole('Admin', 'JefeSala', 'Supervis
       (body.email as string | undefined) || '', (body.telefono as string | undefined) || '',
       (body.direccion as string | undefined) ?? null, (body.ciudad as string | undefined) ?? null,
       (body.comuna as string | undefined) ?? null, (body.region as string | undefined) ?? null,
-      (body.ejecutivoId as string | undefined) ?? null,
+      ejecutivoId,
       (body.estado as string | undefined) || 'Activo',
       (body.fechaRegistro as string | undefined) ?? now,
       (body.representanteNombre as string | undefined) ?? null, (body.representanteRut as string | undefined) ?? null,
       (body.representanteNacionalidad as string | undefined) ?? null, (body.representanteEmail as string | undefined) ?? null,
       (body.representanteTelefono as string | undefined) ?? null, (body.representanteDireccion as string | undefined) ?? null,
-      JSON.stringify(body.historial || []), JSON.stringify(body.documents || []),
+      JSON.stringify(historial || []), JSON.stringify(body.documents || []),
       now, now, canalRegistro
     );
-  res.json({ id, ...body, canalRegistro: canalRegistro ?? undefined });
+
+  // Reparto de leads web: SOLO canal Web, SOLO cliente nuevo y SOLO si quien lo crea no
+  // indicó ejecutivo. Sala de Ventas queda con quien lo registra (lo manda el frontend).
+  // Pool vacío o proyecto excluido → no se asigna nada (queda como siempre).
+  let asignado: Ejecutivo | null = null;
+  const existe = proyectoId && esCanalConTurno(canalRegistro) && !ejecutivoSolicitado
+    ? await db.prepare('SELECT id FROM clients WHERE id = ?').get(id)
+    : undefined;
+  if (proyectoId && esCanalConTurno(canalRegistro) && !ejecutivoSolicitado && !existe) {
+    await withTx(async (tx) => {
+      asignado = await elegirEjecutivoPorTurno(tx, proyectoId);
+      const historial = asignado
+        ? [...((body.historial as unknown[] | undefined) || []), entradaHistorialAsignacion(asignado)]
+        : body.historial;
+      await guardarCliente(tx, asignado ? asignado.id : null, historial);
+    });
+  } else {
+    await guardarCliente(db, ejecutivoSolicitado, body.historial);
+  }
+
+  if (asignado) {
+    const ej: Ejecutivo = asignado;
+    const proy = await db.prepare('SELECT nombre FROM projects WHERE id = ?').get(proyectoId) as { nombre: string } | undefined;
+    const asignacion: AsignacionLead = {
+      ejecutivo: ej, clientId: id, nombre: (body.nombre as string | undefined) || '',
+      proyectoId, proyecto: proy?.nombre ?? proyectoId,
+      email: (body.email as string | undefined) || null, telefono: (body.telefono as string | undefined) || null,
+      rut: (body.rut as string | undefined) || null, canal: canalRegistro,
+    };
+    await notificarAsignacionesEnApp([asignacion]);
+    void enviarCorreosAsignacion([asignacion]);
+  }
+  res.json({ id, ...body, canalRegistro: canalRegistro ?? undefined, ...(asignado ? { ejecutivoId: (asignado as Ejecutivo).id } : {}) });
 });
 
 app.patch('/api/clients/:id', requireAuth, requireRole('Admin', 'JefeSala', 'Supervisor', 'Ventas'), bloquearSiTerminado(desdeTabla('clients')), async (req, res) => {
@@ -3034,6 +3106,23 @@ app.patch('/api/clients/:id', requireAuth, requireRole('Admin', 'JefeSala', 'Sup
   if (canalRegistroInvalido(body.canalRegistro)) {
     res.status(400).json({ error: `Canal de registro inválido. Valores permitidos: ${CANALES_REGISTRO.join(', ')}.` });
     return;
+  }
+
+  // Reasignación de ejecutivo: solo Admin/JefeSala/Supervisor eligen a otra persona, y el
+  // destino tiene que ser un usuario activo (que no sea de solo lectura).
+  const nuevoEjecutivoId = typeof body.ejecutivoId === 'string' && body.ejecutivoId.trim() ? body.ejecutivoId.trim() : null;
+  const ejecutivoCambia = nuevoEjecutivoId !== null && nuevoEjecutivoId !== (existing.ejecutivo_id ?? null);
+  if (ejecutivoCambia) {
+    if (userRole === 'Ventas') {
+      res.status(403).json({ error: 'No puedes reasignar clientes a otro ejecutivo' });
+      return;
+    }
+    const destino = await db.prepare('SELECT id, role, activo FROM users WHERE id = ?').get(nuevoEjecutivoId) as
+      { id: string; role: string; activo: boolean } | undefined;
+    if (!destino || destino.activo === false || destino.role === 'Lectura') {
+      res.status(400).json({ error: 'El ejecutivo indicado no existe o no está activo' });
+      return;
+    }
   }
 
   // Un canal ausente o vacío no borra el que ya tiene: la ficha manda el cliente entero
@@ -3070,6 +3159,21 @@ app.patch('/api/clients/:id', requireAuth, requireRole('Admin', 'JefeSala', 'Sup
       normalizarCanalRegistro(body.canalRegistro) ?? existing.canal_registro ?? null,
       now, req.params.id
     );
+
+  // Aviso en la app al nuevo ejecutivo (si no fue él mismo quien se lo asignó).
+  if (ejecutivoCambia && nuevoEjecutivoId !== userId) {
+    const proy = existing.project_id
+      ? await db.prepare('SELECT nombre FROM projects WHERE id = ?').get(existing.project_id) as { nombre: string } | undefined
+      : undefined;
+    await notificarAsignacionesEnApp([{
+      ejecutivo: { id: nuevoEjecutivoId as string, name: '', email: '', telefono: '' },
+      clientId: req.params.id,
+      nombre: ((body.nombre as string | undefined) ?? existing.nombre) || '',
+      proyectoId: existing.project_id || '',
+      proyecto: proy?.nombre ?? '',
+      motivo: 'reasignacion',
+    }]);
+  }
   res.json({ ok: true });
 });
 
@@ -3140,12 +3244,19 @@ app.post('/api/clients/bulk-import', requireAuth, requireRole('Admin', 'JefeSala
 
   // importedIds: el frontend agrega a la lista solo lo que realmente entró, no las filas
   // rechazadas (antes las sumaba todas y además las re-POSTeaba una por una).
-  const results = { success: 0, errors: [] as string[], importedIds: [] as string[] };
+  // ejecutivoPorCliente: el reparto de leads web decide el ejecutivo en el servidor; el
+  // frontend lo necesita para no mostrar (ni re-guardar) estos clientes como "sin asignar".
+  const results = { success: 0, errors: [] as string[], importedIds: [] as string[], ejecutivoPorCliente: {} as Record<string, string> };
+  const asignaciones: AsignacionLead[] = [];
   const now = new Date().toISOString();
+  const proyectoNombre = projectId
+    ? ((await db.prepare('SELECT nombre FROM projects WHERE id = ?').get(projectId) as { nombre: string } | undefined)?.nombre ?? projectId)
+    : '';
 
   // Import best-effort por fila: cada INSERT es independiente (sin transacción única)
   // para preservar el "continúa ante error". En PostgreSQL un error dentro de una
-  // transacción la aborta entera, por eso NO se envuelve en withTx.
+  // transacción la aborta entera, por eso NO se envuelve TODO en withTx. Solo las filas de
+  // canal Web usan una transacción PROPIA (lock del turno + INSERT) para repartirse.
   // ON CONFLICT (id) DO NOTHING ignora duplicados (antes INSERT OR IGNORE).
   for (let idx = 0; idx < clientList.length; idx++) {
     const c = clientList[idx];
@@ -3160,21 +3271,22 @@ app.post('/api/clients/bulk-import', requireAuth, requireRole('Admin', 'JefeSala
         continue;
       }
       const id = (c.id as string | undefined) || crypto.randomUUID();
-      const ins = await db.prepare(`
+      const filaProyecto = (projectId || c.projectId) as string;
+      const insertar = (ex: Db, ejecutivoId: string | null, historial: unknown) => ex.prepare(`
         INSERT INTO clients (
           id, project_id, tipo_persona, nombre, rut,
           email, telefono, direccion, ciudad, comuna,
           region, profesion, sueldo_range, fecha_nacimiento,
           nacionalidad, representante_nombre, representante_rut,
           estado, fecha_registro, historial, documents, created_at, updated_at,
-          canal_registro
+          canal_registro, ejecutivo_id
         ) VALUES (
           ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-          ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+          ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
         )
         ON CONFLICT (id) DO NOTHING
       `).run(
-        id, (projectId || c.projectId) as string,
+        id, filaProyecto,
         (c.tipoPersona as string | undefined) || 'Natural',
         (c.nombre as string).trim(),
         (c.rut as string | undefined) || '',
@@ -3192,20 +3304,51 @@ app.post('/api/clients/bulk-import', requireAuth, requireRole('Admin', 'JefeSala
         (c.representanteRut as string | undefined) || null,
         (c.estado as string | undefined) || 'Prospecto',
         now,
-        JSON.stringify(c.historial || []),
+        JSON.stringify(historial || []),
         JSON.stringify(c.documents || []),
         now, now,
-        canalRegistro
+        canalRegistro,
+        ejecutivoId
       );
+
+      let ins: { changes: number };
+      let asignado: Ejecutivo | null = null;
+      if (esCanalConTurno(canalRegistro) && filaProyecto) {
+        ins = await withTx(async (tx) => {
+          const elegido = await elegirEjecutivoPorTurno(tx, filaProyecto);
+          const historial = elegido
+            ? [...((c.historial as unknown[] | undefined) || []), entradaHistorialAsignacion(elegido)]
+            : c.historial;
+          const r = await insertar(tx, elegido ? elegido.id : null, historial);
+          if (r.changes > 0) asignado = elegido;
+          return r;
+        });
+      } else {
+        ins = await insertar(db, null, c.historial);
+      }
       if (ins.changes === 0) {
         results.errors.push(`Fila ${idx + 2}: ya existía un cliente con ese id`);
         continue;
       }
       results.success++;
       results.importedIds.push(id);
+      if (asignado) {
+        const ej: Ejecutivo = asignado;
+        results.ejecutivoPorCliente[id] = ej.id;
+        asignaciones.push({
+          ejecutivo: ej, clientId: id, nombre: (c.nombre as string).trim(),
+          proyectoId: filaProyecto, proyecto: proyectoNombre,
+          email: (c.email as string | undefined) || null, telefono: (c.telefono as string | undefined) || null,
+          rut: (c.rut as string | undefined) || null, canal: canalRegistro,
+        });
+      }
     } catch (err) {
       results.errors.push(`Fila ${idx + 2}: ${(err as Error).message}`);
     }
+  }
+  if (asignaciones.length > 0) {
+    await notificarAsignacionesEnApp(asignaciones);
+    void enviarCorreosAsignacion(asignaciones); // un correo por ejecutivo (resumen si son varios)
   }
   res.json(results);
 });
@@ -4517,6 +4660,8 @@ if (isMain) {
       await db.prepare(`ALTER TABLE users ADD COLUMN IF NOT EXISTS password_temporal BOOLEAN NOT NULL DEFAULT false`).run();
       // ── Punto 9: teléfono de contacto del ejecutivo, para la firma de la cotización ──
       await db.prepare(`ALTER TABLE users ADD COLUMN IF NOT EXISTS telefono TEXT`).run();
+      // ── Reparto de leads web: marca "recibe leads" (default false: nadie reparte hasta que un Admin lo marque) ──
+      await ensureLeadAssignmentSchema();
       {
         // Una sola vez (flag): permite que un Admin reactive la cuenta luego sin que el arranque la vuelva a apagar.
         const done = await db.prepare("SELECT value FROM app_state WHERE key = 'migration_lectura_desactivada'").get() as { value: string } | undefined;

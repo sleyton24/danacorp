@@ -304,6 +304,8 @@ CREATE TABLE IF NOT EXISTS users (
   assigned_project_ids JSONB NOT NULL DEFAULT '[]',
   activo BOOLEAN NOT NULL DEFAULT true,
   password_temporal BOOLEAN NOT NULL DEFAULT false,
+  -- Entra al turno de leads web (leadAssignment.ts). Default false: nadie reparte hasta que un Admin lo marque.
+  recibe_leads BOOLEAN NOT NULL DEFAULT false,
   created_at TIMESTAMPTZ DEFAULT now(),
   updated_at TIMESTAMPTZ DEFAULT now()
 );

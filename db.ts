@@ -98,6 +98,19 @@ export async function withTx<T>(fn: (tx: Db) => Promise<T>): Promise<T> {
   }
 }
 
+// Igual que withTx, pero SIEMPRE termina en ROLLBACK: sirve para ensayar (dry-run) una
+// operación completa viendo sus resultados sin dejar nada escrito.
+export async function withTxRollback<T>(fn: (tx: Db) => Promise<T>): Promise<T> {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    return await fn(makeDb(client));
+  } finally {
+    try { await client.query('ROLLBACK'); } catch { /* ignora errores de rollback */ }
+    client.release();
+  }
+}
+
 // Aplica scripts/schema.sql (idempotente). Lo usan el script de migración y los tests;
 // NO se ejecuta al arrancar el servidor.
 export async function ensureSchema(): Promise<void> {

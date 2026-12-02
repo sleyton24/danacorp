@@ -395,14 +395,22 @@ const App: React.FC = () => {
     }).catch(() => {});
   };
 
-  const createClient = async (client: Client) => {
+  /**
+   * Crea el cliente en el backend y devuelve lo que el servidor guardó. El servidor manda
+   * sobre el ejecutivo: los de canal Web los reparte el turno de leads (leadAssignment.ts).
+   */
+  const createClient = async (client: Client): Promise<{ ejecutivoId?: string } | null> => {
     const tok = tokenRef.current;
-    if (!tok) return;
-    await fetch('/api/clients', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tok}` },
-      body: JSON.stringify(client),
-    }).catch(() => {});
+    if (!tok) return null;
+    try {
+      const res = await fetch('/api/clients', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tok}` },
+        body: JSON.stringify(client),
+      });
+      if (!res.ok) return null;
+      return await res.json() as { ejecutivoId?: string };
+    } catch { return null; }
   };
 
   /**
@@ -611,13 +619,22 @@ const App: React.FC = () => {
             persistClient(merged);
             addAuditLog('Clientes', 'Actualización', client.nombre, `Prospecto actualizado con nuevos datos/documentos.`);
         } else {
+            // Sala de Ventas: el ejecutivo es quien lo registra (si está Activo). Web: NO se
+            // pisa; el servidor lo asigna por turno entre los ejecutivos que reciben leads.
             const clientWithProject = {
               ...client,
               projectId: currentProjectId || '',
-              ejecutivoId: client.estado === 'Activo' ? currentUser.id : client.ejecutivoId
+              ejecutivoId: client.canalRegistro === 'Web'
+                ? client.ejecutivoId
+                : (client.estado === 'Activo' ? currentUser.id : client.ejecutivoId)
             };
             setClients(prev => [clientWithProject, ...prev]);
-            createClient(clientWithProject);
+            void createClient(clientWithProject).then(saved => {
+              // Refleja lo que asignó el servidor (si lo hizo) en la lista local.
+              if (saved?.ejecutivoId) {
+                setClients(prev => prev.map(c => c.id === clientWithProject.id ? { ...c, ejecutivoId: saved.ejecutivoId } : c));
+              }
+            });
             addAuditLog('Clientes', 'Creación', client.nombre, `Nuevo prospecto registrado.`);
         }
         showToast('Cliente creado');
@@ -698,7 +715,8 @@ const App: React.FC = () => {
       });
 
       setUnits(prev => prev.map(u => u.id === unitId ? applyAssignment(u) : u));
-      setClients(prev => prev.map(c => c.id === clientId ? { ...c, ejecutivoId: currentUser.id } : c));
+      // Si el cliente ya tiene ejecutivo (p. ej. el que le tocó por turno), no se le pisa.
+      setClients(prev => prev.map(c => c.id === clientId ? { ...c, ejecutivoId: c.ejecutivoId || currentUser.id } : c));
 
       // Fix B: actualizar selectedUnit para que UnitDetail reciba props frescos inmediatamente
       if (selectedUnit?.id === unitId) {
@@ -708,7 +726,7 @@ const App: React.FC = () => {
       const unit = units.find(u => u.id === unitId);
       const client = clients.find(c => c.id === clientId);
 
-      if (client) persistClient({ ...client, ejecutivoId: currentUser.id });
+      if (client) persistClient({ ...client, ejecutivoId: client.ejecutivoId || currentUser.id });
 
       if (unit && client) {
         addAuditLog('Clientes', 'Asignación', client.nombre, `Asignación de unidad ${unit.numero}. Ejecutivo: ${currentUser.name}.`);

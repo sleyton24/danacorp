@@ -50,15 +50,16 @@ export const ProfileAdministration: React.FC<ProfileAdministrationProps> = ({
       company: string, 
       telefono: string,
       role: 'Admin' | 'Supervisor' | 'Ventas' | 'Lectura' | 'JefeSala',
-      assignedProjectIds: string[]
+      assignedProjectIds: string[],
+      recibeLeads: boolean
   }>({
-    name: '', email: '', company: '', telefono: '', role: 'Ventas', assignedProjectIds: []
+    name: '', email: '', company: '', telefono: '', role: 'Ventas', assignedProjectIds: [], recibeLeads: false
   });
 
   // Reset form when opening modal
   useEffect(() => {
     if (!editingUser) {
-        setFormData({ name: '', email: '', company: '', telefono: '', role: 'Ventas', assignedProjectIds: [] });
+        setFormData({ name: '', email: '', company: '', telefono: '', role: 'Ventas', assignedProjectIds: [], recibeLeads: false });
     } else {
         setFormData({
             name: editingUser.name,
@@ -66,7 +67,8 @@ export const ProfileAdministration: React.FC<ProfileAdministrationProps> = ({
             company: editingUser.company || '',
             telefono: editingUser.telefono || '',
             role: editingUser.role,
-            assignedProjectIds: editingUser.assignedProjectIds || []
+            assignedProjectIds: editingUser.assignedProjectIds || [],
+            recibeLeads: editingUser.recibeLeads === true
         });
     }
   }, [editingUser, isModalOpen]);
@@ -116,6 +118,7 @@ export const ProfileAdministration: React.FC<ProfileAdministrationProps> = ({
             telefono: formData.telefono,
             role: formData.role,
             assignedProjectIds: formData.assignedProjectIds,
+            recibeLeads: formData.role === 'Lectura' ? false : formData.recibeLeads,
           }),
         });
         const body = await res.json().catch(() => ({}));
@@ -149,6 +152,7 @@ export const ProfileAdministration: React.FC<ProfileAdministrationProps> = ({
           telefono: formData.telefono,
           role: formData.role,
           assignedProjectIds: formData.assignedProjectIds,
+          recibeLeads: formData.role === 'Lectura' ? false : formData.recibeLeads,
         }),
       });
       const body = await res.json().catch(() => ({}));
@@ -291,6 +295,11 @@ export const ProfileAdministration: React.FC<ProfileAdministrationProps> = ({
                                          <div className="text-xs text-gray-500 dark:text-gray-400 flex items-center gap-1">
                                              <Mail className="w-3 h-3" /> {user.email}
                                          </div>
+                                         {user.recibeLeads && user.activo !== false && (
+                                             <div className="text-xs text-emerald-700 dark:text-emerald-400 flex items-center gap-1 mt-0.5">
+                                                 <CheckSquare className="w-3 h-3" /> Recibe leads web
+                                             </div>
+                                         )}
                                          {user.passwordTemporal && (
                                              <div className="text-xs text-amber-600 dark:text-amber-400 flex items-center gap-1 mt-0.5">
                                                  <KeyRound className="w-3 h-3" /> Clave provisoria pendiente
@@ -476,6 +485,24 @@ export const ProfileAdministration: React.FC<ProfileAdministrationProps> = ({
                              </div>
                          )}
                      </div>
+                 )}
+
+                 {/* Reparto de leads web: quién entra al turno. El rol Lectura no puede. */}
+                 {formData.role !== 'Lectura' && (
+                     <label className="flex items-start gap-3 p-3 rounded-xl border border-gray-200 dark:border-gray-600 bg-gray-50 dark:bg-gray-700/50 cursor-pointer">
+                         <input
+                             type="checkbox"
+                             checked={formData.recibeLeads}
+                             onChange={e => setFormData({ ...formData, recibeLeads: e.target.checked })}
+                             className="mt-0.5 h-4 w-4 rounded border-gray-300 text-blue-600 focus:ring-blue-500"
+                         />
+                         <span>
+                             <span className="block text-sm font-medium text-gray-900 dark:text-white">Recibe leads web</span>
+                             <span className="block text-[11px] text-gray-500 dark:text-gray-400 mt-0.5">
+                                 Entra al reparto parejo de los leads que llegan por la web, en cada proyecto al que tenga acceso. Los registrados en Sala de Ventas se quedan con quien los registra.
+                             </span>
+                         </span>
+                     </label>
                  )}
 
                  {formData.role === 'Admin' && (
