@@ -23,6 +23,8 @@
  *    entran al turno (p. ej. SV155).
  *  - LEADS_NOTIFY_ENABLED / LEADS_SMTP_*: las mismas del aviso a Tatiana; el correo al
  *    ejecutivo sale por esa configuración. LEADS_NOTIFY_EJECUTIVO=false lo apaga solo a él.
+ *  - LEADS_ASSIGN_NOTIFY_CC: correos (separados por coma) que reciben un aviso por cada
+ *    lead asignado (backfill y asignación automática). Ej.: trojas@danacorp.cl.
  */
 import crypto from 'crypto';
 import { db, type Db } from './db';
@@ -234,21 +236,58 @@ function cuerpoCorreo(ejecutivo: Ejecutivo, items: AsignacionLead[]): { subject:
  * configuración LEADS_SMTP_* y el mismo interruptor LEADS_NOTIFY_ENABLED que el aviso a
  * Tatiana. No lanza.
  */
+/** Destinatarios del aviso por cada lead asignado (LEADS_ASSIGN_NOTIFY_CC, separados por coma). */
+export function destinatariosAvisoAsignacion(): string[] {
+  return (process.env.LEADS_ASSIGN_NOTIFY_CC || '')
+    .split(',')
+    .map(s => s.trim())
+    .filter(s => s.includes('@'));
+}
+
+function cuerpoAvisoAsignacion(a: AsignacionLead): { subject: string; text: string } {
+  const url = process.env.FRONTEND_URL ? `\n\nÁbrelo en Danaworks: ${process.env.FRONTEND_URL}` : '';
+  return {
+    subject: `Lead asignado a ${a.ejecutivo.name} — ${a.proyecto}: ${a.nombre}`,
+    text: [
+      `Se asignó un lead de ${a.proyecto} a ${a.ejecutivo.name} <${a.ejecutivo.email}>.`,
+      '',
+      `Nombre: ${a.nombre}`,
+      `Email: ${a.email || '-'}`,
+      `Teléfono: ${a.telefono || '-'}`,
+      `RUT: ${a.rut || '-'}`,
+      ...(a.tipologia ? [`Tipología: ${a.tipologia}`] : []),
+      ...(a.mensaje ? [`Mensaje: ${a.mensaje}`] : []),
+      `Canal: ${a.canal || 'Web'}`,
+    ].join('\n') + url,
+  };
+}
+
+/**
+ * Correo al ejecutivo (uno por ejecutivo; si le tocaron varios, un resumen) y, si está
+ * LEADS_ASSIGN_NOTIFY_CC, un aviso por cada lead a esos destinatarios (p. ej. Tatiana).
+ * Usa la misma configuración LEADS_SMTP_* y el mismo interruptor LEADS_NOTIFY_ENABLED
+ * que el aviso del formulario. LEADS_NOTIFY_EJECUTIVO=false apaga solo el correo al
+ * ejecutivo; el aviso a CC sigue saliendo. No lanza.
+ */
 export async function enviarCorreosAsignacion(asignaciones: AsignacionLead[]): Promise<void> {
   if (asignaciones.length === 0) return;
   if (process.env.LEADS_NOTIFY_ENABLED !== 'true') return;
-  if (process.env.LEADS_NOTIFY_EJECUTIVO === 'false') return;
+  const avisoCc = destinatariosAvisoAsignacion();
+  const enviarEjecutivo = process.env.LEADS_NOTIFY_EJECUTIVO !== 'false';
+  if (!enviarEjecutivo && avisoCc.length === 0) return;
   const host = process.env.LEADS_SMTP_HOST || process.env.SMTP_HOST;
   if (!host) {
-    console.warn('[reparto-leads] LEADS_NOTIFY_ENABLED=true pero no hay LEADS_SMTP_HOST/SMTP_HOST; no se envía correo al ejecutivo');
+    console.warn('[reparto-leads] LEADS_NOTIFY_ENABLED=true pero no hay LEADS_SMTP_HOST/SMTP_HOST; no se envía correo');
     return;
   }
   const porEjecutivo = new Map<string, AsignacionLead[]>();
-  for (const a of asignaciones) {
-    if (!a.ejecutivo.email) continue;
-    porEjecutivo.set(a.ejecutivo.id, [...(porEjecutivo.get(a.ejecutivo.id) ?? []), a]);
+  if (enviarEjecutivo) {
+    for (const a of asignaciones) {
+      if (!a.ejecutivo.email) continue;
+      porEjecutivo.set(a.ejecutivo.id, [...(porEjecutivo.get(a.ejecutivo.id) ?? []), a]);
+    }
   }
-  if (porEjecutivo.size === 0) return;
+  if (porEjecutivo.size === 0 && avisoCc.length === 0) return;
   try {
     const nodemailer = await import('nodemailer');
     const transporter = nodemailer.createTransport({
@@ -259,21 +298,34 @@ export async function enviarCorreosAsignacion(asignaciones: AsignacionLead[]): P
         ? { user: process.env.LEADS_SMTP_USER, pass: process.env.LEADS_SMTP_PASS || '' }
         : undefined,
     });
+    const from = process.env.LEADS_SMTP_FROM || process.env.SMTP_FROM || 'no-reply@danacorp.cl';
     for (const items of porEjecutivo.values()) {
       const ejecutivo = items[0].ejecutivo;
       const { subject, text } = cuerpoCorreo(ejecutivo, items);
       try {
-        await transporter.sendMail({
-          from: process.env.LEADS_SMTP_FROM || process.env.SMTP_FROM || 'no-reply@danacorp.cl',
-          to: ejecutivo.email,
-          subject,
-          text,
-        });
+        const info = await transporter.sendMail({ from, to: ejecutivo.email, subject, text });
+        const rechazados = Array.isArray(info.rejected) ? info.rejected : [];
+        console.log(`[reparto-leads] correo al ejecutivo ${ejecutivo.email} messageId=${info.messageId || '-'} rechazados=${rechazados.length}`);
+        if (rechazados.length) console.error('[reparto-leads] destinatarios rechazados:', rechazados.join(', '));
       } catch (err) {
         console.error('[reparto-leads] no se pudo enviar el correo al ejecutivo:', (err as Error).message);
       }
     }
+    if (avisoCc.length > 0) {
+      const toCc = avisoCc.join(', ');
+      for (const a of asignaciones) {
+        const { subject, text } = cuerpoAvisoAsignacion(a);
+        try {
+          const info = await transporter.sendMail({ from, to: toCc, subject, text });
+          const rechazados = Array.isArray(info.rejected) ? info.rejected : [];
+          console.log(`[reparto-leads] aviso de asignación a ${toCc} (${a.nombre} → ${a.ejecutivo.name}) messageId=${info.messageId || '-'} rechazados=${rechazados.length}`);
+          if (rechazados.length) console.error('[reparto-leads] destinatarios rechazados:', rechazados.join(', '));
+        } catch (err) {
+          console.error('[reparto-leads] no se pudo enviar el aviso de asignación:', (err as Error).message);
+        }
+      }
+    }
   } catch (err) {
-    console.error('[reparto-leads] error preparando el correo al ejecutivo:', (err as Error).message);
+    console.error('[reparto-leads] error preparando el correo de asignación:', (err as Error).message);
   }
 }

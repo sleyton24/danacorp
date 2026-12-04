@@ -13,6 +13,7 @@
 ## Variables de entorno (opcionales)
 - `LEADS_ASSIGN_EXCLUDE_PROJECT_IDS` — ids de proyecto (coma) que nunca entran al turno. Recomendado: `5abd7eaf-4d2b-4e80-8112-c5034db4579d` (SV155).
 - `LEADS_NOTIFY_EJECUTIVO=false` — no enviar el correo al ejecutivo.
+- `LEADS_ASSIGN_NOTIFY_CC` — correos (separados por coma) que reciben un aviso por cada lead asignado (backfill y asignación automática). En producción: `trojas@danacorp.cl`.
 
 ## Migración
 `scripts/migrate-recibe-leads.sql` (idempotente). `init()` del servidor ejecuta el mismo ALTER al arrancar; no es necesario aplicarla a mano.

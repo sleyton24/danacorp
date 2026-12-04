@@ -351,6 +351,36 @@ describe('turno por proyecto, alta manual (POST /api/clients)', () => {
     expect(mail.subject).toContain('Proyecto A');
     expect(mail.text).toContain('Cliente n1');
   });
+
+  it('LEADS_ASSIGN_NOTIFY_CC manda un aviso a Tatiana por cada lead, además del correo al ejecutivo', async () => {
+    process.env.LEADS_NOTIFY_ENABLED = 'true';
+    process.env.LEADS_SMTP_HOST = 'smtp.test';
+    process.env.LEADS_ASSIGN_NOTIFY_CC = 'trojas@danacorp.cl';
+    await crearUsuario({ id: 'ej-a', name: 'Ana', email: 'ana@danacorp.cl', recibe: true });
+    await crear('n-cc', P_A, 'Web');
+    await vi.waitFor(() => expect(sendMail).toHaveBeenCalledTimes(2));
+    const destinos = sendMail.mock.calls.map(c => c[0].to).sort();
+    expect(destinos).toEqual(['ana@danacorp.cl', 'trojas@danacorp.cl']);
+    const aviso = sendMail.mock.calls.map(c => c[0]).find(m => m.to === 'trojas@danacorp.cl')!;
+    expect(aviso.subject).toContain('Ana');
+    expect(aviso.text).toContain('Cliente n-cc');
+    delete process.env.LEADS_ASSIGN_NOTIFY_CC;
+    delete process.env.LEADS_SMTP_HOST;
+  });
+
+  it('con LEADS_NOTIFY_EJECUTIVO=false el aviso a Tatiana igual sale', async () => {
+    process.env.LEADS_NOTIFY_ENABLED = 'true';
+    process.env.LEADS_NOTIFY_EJECUTIVO = 'false';
+    process.env.LEADS_SMTP_HOST = 'smtp.test';
+    process.env.LEADS_ASSIGN_NOTIFY_CC = 'trojas@danacorp.cl';
+    await crearUsuario({ id: 'ej-a', name: 'Ana', email: 'ana@danacorp.cl', recibe: true });
+    await crear('n-cc2', P_A, 'Web');
+    await vi.waitFor(() => expect(sendMail).toHaveBeenCalledTimes(1));
+    expect(sendMail.mock.calls[0][0].to).toBe('trojas@danacorp.cl');
+    delete process.env.LEADS_NOTIFY_EJECUTIVO;
+    delete process.env.LEADS_ASSIGN_NOTIFY_CC;
+    delete process.env.LEADS_SMTP_HOST;
+  });
 });
 
 describe('carga masiva (bulk-import)', () => {
@@ -596,6 +626,28 @@ describe('backfill de leads web sin ejecutivo', () => {
     await ejecutarBackfill({ apply: true, email: true });
     expect(sendMail.mock.calls.map(c => c[0].to).sort()).toEqual(['ana@danacorp.cl', 'beto@danacorp.cl']);
     delete process.env.LEADS_SMTP_HOST;
+  });
+
+  it('--apply --email con LEADS_ASSIGN_NOTIFY_CC avisa a Tatiana por cada lead y al ejecutivo', async () => {
+    const { ejecutarBackfill } = await import('../scripts/backfill-reparto-leads');
+    process.env.LEADS_NOTIFY_ENABLED = 'true';
+    process.env.LEADS_SMTP_HOST = 'smtp.test';
+    process.env.LEADS_ASSIGN_NOTIFY_CC = 'trojas@danacorp.cl';
+    await leadsSinEjecutivo(3);
+    sendMail.mockClear();
+    await crearUsuario({ id: 'ej-a', name: 'Ana', email: 'ana@danacorp.cl', recibe: true });
+    await crearUsuario({ id: 'ej-b', name: 'Beto', email: 'beto@danacorp.cl', recibe: true });
+    await ejecutarBackfill({ apply: true, email: true });
+    const destinos = sendMail.mock.calls.map(c => c[0].to);
+    expect(destinos.filter(d => d === 'ana@danacorp.cl')).toHaveLength(1);
+    expect(destinos.filter(d => d === 'beto@danacorp.cl')).toHaveLength(1);
+    expect(destinos.filter(d => d === 'trojas@danacorp.cl')).toHaveLength(3);
+    const avisos = sendMail.mock.calls.map(c => c[0]).filter(m => m.to === 'trojas@danacorp.cl');
+    expect(avisos.every(m => String(m.subject).startsWith('Lead asignado a '))).toBe(true);
+    expect(avisos.map(m => m.text).join('\n')).toContain('Ana');
+    expect(avisos.map(m => m.text).join('\n')).toContain('Beto');
+    delete process.env.LEADS_SMTP_HOST;
+    delete process.env.LEADS_ASSIGN_NOTIFY_CC;
   });
 
   it('pool vacío: no cambia nada', async () => {
