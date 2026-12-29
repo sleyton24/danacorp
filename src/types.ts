@@ -120,7 +120,7 @@ export interface RealEstateUnit {
   projectId: string;
   numero: string;
   type: 'Departamento' | 'Bodega' | 'Estacionamiento';
-  estado: 'Disponible' | 'Reservado' | 'Promesado' | 'Escriturado' | 'Libre Asignación' | 'Asignado';
+  estado: 'Disponible' | 'Reservado' | 'Promesado' | 'Escriturado' | 'Libre Asignación' | 'Asignado' | 'Bloqueado';
   /** Solo lectura (lo calcula GET /api/units): la reserva espera aprobación de Supervisor/Admin. */
   reservaPendienteAprobacion?: boolean;
   /** Solo lectura: hay una solicitud de reasignación de cliente esperando aprobación. */

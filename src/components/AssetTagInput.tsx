@@ -45,7 +45,7 @@ export const AssetTagInput: React.FC<AssetTagInputProps> = ({
     // Verificar si está asignado a CUALQUIER departamento del proyecto
     const isAlreadyAssigned = allUnits.some(dept => estaVinculadaA(dept, u));
 
-    return !isAlreadyAssigned && (u.estado === 'Disponible' || u.estado === 'Libre Asignación');
+    return !isAlreadyAssigned && (u.estado === 'Disponible' || u.estado === 'Libre Asignación') && u.estado !== 'Bloqueado';
   });
 
   useEffect(() => {

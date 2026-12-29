@@ -308,7 +308,11 @@ export function estadoEfectivoUnidad(
   vinculos: IndiceVinculos | RealEstateUnit[],
 ): string {
   if (unit.type === 'Departamento') return unit.estado;
-  return departamentoPadre(unit, vinculos)?.estado ?? 'Disponible';
+  const padre = departamentoPadre(unit, vinculos)?.estado;
+  if (padre) return padre;
+  // Sin depto padre: una secundaria bloqueada se muestra como Bloqueado, no como Disponible.
+  if (unit.estado === 'Bloqueado') return 'Bloqueado';
+  return 'Disponible';
 }
 
 /**

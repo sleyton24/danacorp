@@ -41,6 +41,12 @@ describe('validarCambioVinculos', () => {
     expect(errores).toEqual(['Bodega 12 ya está vinculado al Depto 202.']);
   });
 
+  it('rechaza una unidad bloqueada', () => {
+    const bloqueada = u({ type: 'Estacionamiento', numero: '12', estado: 'Bloqueado' });
+    const depto = u({});
+    expect(validarCambioVinculos(depto, { bodegas: [], estacionamientos: ['12'] }, [depto, bloqueada])[0]).toContain('bloqueado');
+  });
+
   it('rechaza una unidad vendida por separado', () => {
     const vendido = u({ type: 'Estacionamiento', numero: '12', estado: 'Promesado', clienteId: 'c1' });
     const depto = u({});

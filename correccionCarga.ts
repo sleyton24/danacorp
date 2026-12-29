@@ -121,6 +121,10 @@ export function validarCambioVinculos(
       const otroDepto = unidadesProyecto.find(d =>
         d.type === 'Departamento' && d.id !== depto.id && arregloDelTipo(d, tipo).includes(numero));
       if (otroDepto) { errores.push(`${tipo} ${numero} ya está vinculado al Depto ${otroDepto.numero}.`); continue; }
+      if (unidad.estado === 'Bloqueado') {
+        errores.push(`${tipo} ${numero} está bloqueado y no se puede vincular.`);
+        continue;
+      }
       if (unidad.clienteId || ESTADOS_COMERCIALES.includes(unidad.estado)) {
         errores.push(`${tipo} ${numero} está vendido por separado (${unidad.estado}).`);
       }

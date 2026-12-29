@@ -201,7 +201,8 @@ export const ClientList: React.FC<ClientListProps> = ({
 
   const availableUnitsForAssignment = useMemo(() => {
     return units.filter(u => 
-      u.estado === 'Disponible' && 
+      (u.estado === 'Disponible' || u.estado === 'Libre Asignación') &&
+      u.estado !== 'Bloqueado' && 
       u.numero.toLowerCase().includes(assignSearchTerm.toLowerCase())
     );
   }, [units, assignSearchTerm]);

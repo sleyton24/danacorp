@@ -334,6 +334,17 @@ describe('estadoEfectivoUnidad', () => {
     expect(estadoEfectivoUnidad(huerfana, [])).toBe('Disponible');
   });
 
+  it('una secundaria bloqueada sin padre se muestra como Bloqueado', () => {
+    const bloqueada = unidad({ id: 'b', numero: '108', type: 'Bodega', estado: 'Bloqueado' });
+    expect(estadoEfectivoUnidad(bloqueada, [])).toBe('Bloqueado');
+  });
+
+  it('una secundaria vinculada hereda el depto aunque ella esté Bloqueado', () => {
+    const depto = unidad({ id: 'd', numero: '212', estado: 'Promesado', bodegas: ['107'] });
+    const bodega = unidad({ id: 'b', numero: '107', type: 'Bodega', estado: 'Bloqueado' });
+    expect(estadoEfectivoUnidad(bodega, [depto])).toBe('Promesado');
+  });
+
   it('acepta el índice ya construido o el arreglo de departamentos', () => {
     const depto = unidad({ id: 'd', numero: '301', estado: 'Reservado', estacionamientos: ['E-5'] });
     const estac = unidad({ id: 'e', numero: 'E-5', type: 'Estacionamiento', estado: 'Asignado' });

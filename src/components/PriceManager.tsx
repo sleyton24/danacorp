@@ -60,8 +60,8 @@ export const PriceManager: React.FC<PriceManagerProps> = ({ units, onUpdateUnit,
     
     // 3. Si encontramos el departamento, heredamos su estado
     if (parent) return parent.estado;
-    
-    // 4. Tarea puntual: Si no tiene departamento asignado, se muestra como "Disponible"
+
+    if (unit.estado === 'Bloqueado') return 'Bloqueado';
     return 'Disponible';
   };
 
@@ -106,7 +106,7 @@ export const PriceManager: React.FC<PriceManagerProps> = ({ units, onUpdateUnit,
           <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-blue-50 dark:bg-blue-900/30 text-blue-800 dark:text-blue-300 text-[10px] font-black border border-blue-100 dark:border-blue-800">
               <Home className="w-3 h-3 text-blue-600" />{parentDepto.numero}
           </span>
-      ) : <span className="text-gray-400 text-[10px] italic font-bold">Disponible</span>;
+      ) : <span className={`text-[10px] italic font-bold ${unit.estado === 'Bloqueado' ? 'text-red-600' : 'text-gray-400'}`}>{unit.estado === 'Bloqueado' ? 'Bloqueado' : 'Disponible'}</span>;
   };
 
   const getUnitAttributes = (unit: RealEstateUnit) => {
@@ -142,6 +142,7 @@ export const PriceManager: React.FC<PriceManagerProps> = ({ units, onUpdateUnit,
       case 'Promesado': return 'bg-blue-100 text-blue-800';
       case 'Escriturado': return 'bg-purple-100 text-purple-800';
       case 'Asignado': return 'bg-gray-100 text-gray-600';
+      case 'Bloqueado': return 'bg-red-100 text-red-800 border border-red-200';
       default: return 'bg-gray-100 text-gray-600';
     }
   };

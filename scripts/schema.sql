@@ -75,6 +75,8 @@ CREATE TABLE IF NOT EXISTS units (
   project_id TEXT NOT NULL,
   type TEXT DEFAULT 'Departamento' NOT NULL,
   numero TEXT NOT NULL,
+  -- Estados: Disponible, Reservado, Promesado, Escriturado; secundarias también
+  -- Libre Asignación, Asignado y Bloqueado (no cotizable ni asignable).
   estado TEXT DEFAULT 'Disponible' NOT NULL,
   superficie DOUBLE PRECISION,
   terraza DOUBLE PRECISION,

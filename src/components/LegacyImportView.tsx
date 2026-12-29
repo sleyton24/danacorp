@@ -52,6 +52,7 @@ export const LegacyImportView: React.FC<LegacyImportViewProps> = ({ onSave, unit
       const unit = units.find(u => u.numero === unitNumber);
       if (!unit) return { text: 'No existe', color: 'text-red-500' };
       if (unit.estado === 'Disponible') return { text: 'Disponible', color: 'text-green-500' };
+      if (unit.estado === 'Bloqueado') return { text: 'Bloqueado', color: 'text-red-600' };
       return { text: `Ocupado (${unit.estado})`, color: 'text-orange-500' };
   };
 
