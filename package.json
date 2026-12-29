@@ -13,6 +13,7 @@
     "typecheck:web": "tsc -p tsconfig.json",
     "test": "vitest run --configLoader runner",
     "migrate": "tsx scripts/migrate-sqlite-to-pg.ts",
+    "bloquear-am253": "tsx scripts/bloquear-secundarias-am253.ts",
     "start": "tsx server.ts"
   },
   "engines": {

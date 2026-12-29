@@ -27,6 +27,10 @@ import {
   normalizarPrograma, diferencias, motivosNoLimpio, planificarReimportacion,
   type UnidadCarga, type FilaReimportacion,
 } from './correccionCarga';
+import {
+  ESTADO_BLOQUEADO, estaBloqueada, esUnidadSecundaria, puedeGestionarBloqueo,
+  estadoAlDesbloquear, mensajeUnidadBloqueada,
+} from './bloqueoUnidades';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -36,7 +40,7 @@ const __dirname = path.dirname(__filename);
 const isMain = process.argv[1] ? import.meta.url === pathToFileURL(process.argv[1]).href : false;
 
 const app = express();
-const PORT = process.env.PORT || 3001;
+const PORT = Number(process.env.PORT) || 3001;
 const JWT_SECRET: string = (() => {
   const s = process.env.JWT_SECRET;
   if (!s) {
@@ -1460,6 +1464,36 @@ app.post('/api/auth/change-password', passwordChangeLimiter, requireAuth, async 
 
 // ── 4. Borradores de Cotización ──────────────────────────────────────────────
 
+/** Rechaza cotizar unidades Bloqueadas. Acepta id o type+numero del proyecto. */
+async function unidadesBloqueadasEnSeleccion(
+  projectId: string | undefined,
+  selectedUnits: unknown,
+): Promise<Array<{ type: string; numero: string }>> {
+  if (!Array.isArray(selectedUnits) || selectedUnits.length === 0) return [];
+  const ids = selectedUnits.map(u => (u as { id?: string }).id).filter((id): id is string => !!id);
+  const pares = selectedUnits
+    .map(u => u as { type?: string; numero?: string })
+    .filter(u => u.type && u.numero);
+  const bloqueadas: Array<{ type: string; numero: string }> = [];
+  if (ids.length > 0) {
+    const rows = await db.prepare(
+      `SELECT type, numero, estado FROM units WHERE id IN (${ids.map(() => '?').join(',')})`,
+    ).all(...ids) as Array<{ type: string; numero: string; estado: string }>;
+    for (const r of rows) if (estaBloqueada(r.estado)) bloqueadas.push({ type: r.type, numero: r.numero });
+  }
+  if (projectId && pares.length > 0) {
+    for (const p of pares) {
+      const r = await db.prepare(
+        'SELECT type, numero, estado FROM units WHERE project_id = ? AND type = ? AND numero = ?',
+      ).get(projectId, p.type, String(p.numero)) as { type: string; numero: string; estado: string } | undefined;
+      if (r && estaBloqueada(r.estado) && !bloqueadas.some(b => b.type === r.type && b.numero === r.numero)) {
+        bloqueadas.push({ type: r.type, numero: r.numero });
+      }
+    }
+  }
+  return bloqueadas;
+}
+
 app.post('/api/quotation-drafts', requireAuth, bloquearSiTerminado(desdeBody('projectId')), async (req, res) => {
   const { id, projectId, clienteRut, clienteNombre, clienteId, ...rest } = req.body as Record<string, unknown>;
   const userId = (req as AuthenticatedRequest).userId;
@@ -1467,6 +1501,13 @@ app.post('/api/quotation-drafts', requireAuth, bloquearSiTerminado(desdeBody('pr
   const now = new Date().toISOString();
   const data = JSON.stringify({ projectId, clienteRut, clienteNombre, clienteId, ...rest });
   await auditProjectAccess(req, projectId as string | undefined, 'POST /api/quotation-drafts');
+
+  const bloqueadas = await unidadesBloqueadasEnSeleccion(projectId as string | undefined, rest.selectedUnits);
+  if (bloqueadas.length > 0) {
+    const u = bloqueadas[0];
+    res.status(409).json({ error: mensajeUnidadBloqueada(u.type, u.numero), code: 'UNIDAD_BLOQUEADA', unidades: bloqueadas });
+    return;
+  }
 
   await db.prepare(`
     INSERT INTO quotation_drafts (id, project_id, user_id, cliente_rut, cliente_nombre, cliente_id, data, created_at, updated_at)
@@ -1586,9 +1627,15 @@ app.post('/api/quotation-drafts/:id/generate', requireAuth, bloquearSiTerminado(
       if (!d) throw new Error('DRAFT_NOT_FOUND');
 
       const data = (() => {
-        try { return JSON.parse(d.data || '{}') as { selectedUnits?: Array<{ id: string; numero: string; precioLista: number }>; adjustments?: Array<{ key: string; value: Record<string, unknown> }>; adjustDrafts?: Record<string, { type: '%' | 'UF'; rawValue: string; applied: boolean }> }; }
+        try { return JSON.parse(d.data || '{}') as { selectedUnits?: Array<{ id: string; numero: string; precioLista: number; type?: string }>; adjustments?: Array<{ key: string; value: Record<string, unknown> }>; adjustDrafts?: Record<string, { type: '%' | 'UF'; rawValue: string; applied: boolean }> }; }
         catch { return {}; }
       })();
+
+      const bloqueadas = await unidadesBloqueadasEnSeleccion(d.project_id, data.selectedUnits);
+      if (bloqueadas.length > 0) {
+        const u = bloqueadas[0];
+        throw new Error(`UNIT_BLOCKED:${u.type}:${u.numero}`);
+      }
 
       await tx.prepare(
         `UPDATE quotation_drafts SET estado = 'generada', fecha_generada = ?, generada_por = ? WHERE id = ?`
@@ -1653,6 +1700,11 @@ app.post('/api/quotation-drafts/:id/generate', requireAuth, bloquearSiTerminado(
   } catch (err: unknown) {
     const msg = (err as Error).message;
     if (msg === 'DRAFT_NOT_FOUND') { res.status(404).json({ error: 'Borrador no encontrado o sin permisos' }); return; }
+    if (msg?.startsWith('UNIT_BLOCKED')) {
+      const [, type, numero] = msg.split(':');
+      res.status(409).json({ error: mensajeUnidadBloqueada(type, numero), code: 'UNIDAD_BLOQUEADA' });
+      return;
+    }
     console.error('[generate quotation]', err);
     res.status(500).json({ error: 'Error al generar la cotización' });
   }
@@ -2017,8 +2069,12 @@ app.post('/api/discount-requests', requireAuth, requireRole('Admin', 'JefeSala',
   const id = crypto.randomUUID();
   const now = new Date().toISOString();
 
-  const unit = await db.prepare('SELECT precio_lista FROM units WHERE id = ?').get(unitId as string) as { precio_lista: number } | undefined;
+  const unit = await db.prepare('SELECT precio_lista, estado, type, numero FROM units WHERE id = ?').get(unitId as string) as { precio_lista: number; estado: string; type: string; numero: string } | undefined;
   if (!unit) { res.status(404).json({ error: 'Unidad no encontrada' }); return; }
+  if (estaBloqueada(unit.estado)) {
+    res.status(409).json({ error: mensajeUnidadBloqueada(unit.type, unit.numero), code: 'UNIDAD_BLOQUEADA' });
+    return;
+  }
 
   const precioOriginal = unit.precio_lista;
   const precioSol = precioSolicitado as number;
@@ -3221,7 +3277,7 @@ app.get('/api/units', requireAuth, async (req, res) => {
 
   let rows: Array<Record<string, unknown>>;
   if (userRole === 'Ventas') {
-    let ventasSql = `SELECT u.* FROM units u WHERE (u.estado IN ('Disponible', 'Libre Asignación') OR u.cliente_id IN (SELECT id FROM clients WHERE ejecutivo_id = ?))`;
+    let ventasSql = `SELECT u.* FROM units u WHERE (u.estado IN ('Disponible', 'Libre Asignación', 'Bloqueado') OR u.cliente_id IN (SELECT id FROM clients WHERE ejecutivo_id = ?))`;
     const ventasParams: Array<string | number | null> = [userId];
     if (projectId) { ventasSql += ' AND u.project_id = ?'; ventasParams.push(projectId); }
     if (estado) { ventasSql += ' AND u.estado = ?'; ventasParams.push(estado); }
@@ -3695,6 +3751,52 @@ app.patch('/api/units/:id', requireAuth, requireRole('Admin', 'JefeSala', 'Super
     ? (await db.prepare('SELECT nombre FROM clients WHERE id = ?').get(existing.cliente_id as string) as { nombre: string } | undefined)?.nombre || null
     : null;
 
+  // ── Bloqueo de unidades secundarias ────────────────────────────────────────
+  // Bloqueado no se cotiza, no se asigna y no se vincula. Solo Admin/Supervisor
+  // bloquean o desbloquean, y solo bodegas/estacionamientos sin cliente ni vínculo.
+  if (estaBloqueada(existing.estado as string)) {
+    if ('clienteId' in body && body.clienteId) {
+      res.status(409).json({ error: mensajeUnidadBloqueada(existing.type as string, existing.numero as string), code: 'UNIDAD_BLOQUEADA' });
+      return;
+    }
+    if ('estado' in body && body.estado !== ESTADO_BLOQUEADO) {
+      if (!puedeGestionarBloqueo(userRole)) {
+        res.status(403).json({ error: 'Solo Admin o Supervisor pueden desbloquear una unidad.', code: 'UNIDAD_BLOQUEADA' });
+        return;
+      }
+      const destino = body.estado as string;
+      const permitido = destino === estadoAlDesbloquear(existing.type as string) || destino === 'Disponible' || destino === 'Libre Asignación';
+      if (!permitido) {
+        res.status(409).json({ error: 'Una unidad bloqueada solo puede desbloquearse a Libre Asignación o Disponible.', code: 'UNIDAD_BLOQUEADA' });
+        return;
+      }
+    }
+  }
+  if ('estado' in body && body.estado === ESTADO_BLOQUEADO && (existing.estado as string) !== ESTADO_BLOQUEADO) {
+    if (!puedeGestionarBloqueo(userRole)) {
+      res.status(403).json({ error: 'Solo Admin o Supervisor pueden bloquear una unidad.', code: 'UNIDAD_BLOQUEADA' });
+      return;
+    }
+    if (!esUnidadSecundaria(existing.type as string)) {
+      res.status(400).json({ error: 'Solo se pueden bloquear bodegas y estacionamientos.', code: 'UNIDAD_BLOQUEADA' });
+      return;
+    }
+    if (existing.cliente_id || ['Reservado', 'Promesado', 'Escriturado', 'Asignado'].includes(existing.estado as string)) {
+      res.status(409).json({ error: 'No se puede bloquear una unidad reservada, promesada, escriturada o asignada.', code: 'UNIDAD_BLOQUEADA' });
+      return;
+    }
+    const proyectoBloqueo = await unidadesParaCarga(existing.project_id as string);
+    const vinculada = proyectoBloqueo.some(d =>
+      d.type === 'Departamento' && (
+        (existing.type === 'Bodega' && d.bodegas.includes(String(existing.numero)))
+        || (existing.type === 'Estacionamiento' && d.estacionamientos.includes(String(existing.numero)))
+      ));
+    if (vinculada) {
+      res.status(409).json({ error: 'No se puede bloquear una unidad vinculada a un departamento: el vínculo se conserva.', code: 'UNIDAD_BLOQUEADA' });
+      return;
+    }
+  }
+
   if (userRole === 'Ventas') {
     if (body.estado === 'Escriturado') {
       res.status(403).json({ error: 'Ventas no puede marcar una unidad como Escriturada' });
@@ -4150,6 +4252,10 @@ app.patch('/api/units/:id/assign', requireAuth, requireRole('Admin', 'JefeSala',
 
       if (!unit) throw new Error('UNIT_NOT_FOUND');
 
+      if (estaBloqueada(unit.estado)) {
+        throw new Error(`UNIT_BLOCKED:${unit.type}:${unit.numero}`);
+      }
+
       const isAvailable = ['Disponible', 'Libre Asignación'].includes(unit.estado);
       const isSameClient = unit.cliente_id === body.clienteId;
       const canReassign = ['Admin', 'JefeSala', 'Supervisor'].includes(userRole);
@@ -4215,6 +4321,11 @@ app.patch('/api/units/:id/assign', requireAuth, requireRole('Admin', 'JefeSala',
   } catch (err: unknown) {
     const msg = (err as Error).message;
     if (msg === 'UNIT_NOT_FOUND') { res.status(404).json({ error: 'Unidad no encontrada' }); return; }
+    if (msg?.startsWith('UNIT_BLOCKED')) {
+      const [, type, numero] = msg.split(':');
+      res.status(409).json({ error: mensajeUnidadBloqueada(type, numero), code: 'UNIDAD_BLOQUEADA' });
+      return;
+    }
     if (msg?.startsWith('UNIT_NOT_AVAILABLE')) {
       const estado = msg.split(':')[1];
       res.status(409).json({ error: `La unidad ya no está disponible (estado: ${estado})`, code: 'UNIT_NOT_AVAILABLE' });

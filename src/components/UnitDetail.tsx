@@ -594,6 +594,8 @@ export const UnitDetail: React.FC<UnitDetailProps> = ({
   // Un proyecto terminado congela la ficha completa: reutiliza el mismo isReadOnly que
   // ya gobierna el rol Lectura y las unidades asociadas a un padre.
   const isReadOnly = currentUser.role === 'Lectura' || isAssociatedToParent || proyectoTerminado === true;
+  const unidadBloqueada = unit.estado === 'Bloqueado' || formData.estado === 'Bloqueado';
+  const puedeGestionarBloqueo = ['Admin', 'Supervisor'].includes(currentUser.role);
   const puedeReasignar = ['Admin', 'Supervisor', 'JefeSala'].includes(currentUser.role);
   // Reserva pendiente de aprobación (dato del servidor, no del formulario). Mientras
   // espera: solo Admin la avanza a Promesado/Escriturado, y el cambio de cliente solo lo
@@ -627,10 +629,12 @@ export const UnitDetail: React.FC<UnitDetailProps> = ({
     Reservado:   'bg-yellow-50 border-yellow-500 text-yellow-700',
     Promesado:   'bg-blue-50 border-blue-500 text-blue-700',
     Escriturado: 'bg-purple-50 border-purple-500 text-purple-700',
+    Bloqueado:   'bg-red-50 border-red-500 text-red-700',
+    'Libre Asignación': 'bg-white border-green-500 text-green-700',
   };
   // isReadOnly, no solo el rol: con el proyecto terminado tampoco se asigna ni reasigna.
-  const canAssign = !isReadOnly && (!formData.clienteId || puedeReasignar);
-  const canAssignClient = !isAssociatedToParent || parentUnit?.estado === 'Disponible';
+  const canAssign = !isReadOnly && !unidadBloqueada && (!formData.clienteId || puedeReasignar);
+  const canAssignClient = !unidadBloqueada && (!isAssociatedToParent || parentUnit?.estado === 'Disponible');
 
   // NUEVA REGLA: permisos del cuadro financiero (descuentos, bono pie, forma de pago) por estado.
   //  Disponible/Reservado → permisos normales de rol.
@@ -909,6 +913,9 @@ export const UnitDetail: React.FC<UnitDetailProps> = ({
 
     if (field === 'estado') {
         // Nueva regla: no avanzar desde Disponible sin cliente
+        if (formData.estado === 'Bloqueado' && value !== 'Bloqueado' && !puedeGestionarBloqueo) {
+            return;
+        }
         if ((value === 'Reservado' || value === 'Promesado') && formData.estado === 'Disponible' && !formData.clienteId) {
             setPendingEstado(value);
             setAssignSearch('');
@@ -1593,16 +1600,28 @@ export const UnitDetail: React.FC<UnitDetailProps> = ({
             </div>
             <div className="flex flex-col sm:flex-row gap-2 sm:items-center">
                 <select
-                    disabled={isReadOnly}
+                    disabled={isReadOnly || (unidadBloqueada && !puedeGestionarBloqueo)}
                     value={formData.estado}
                     onChange={(e) => handleChange('estado', e.target.value)}
-                    title={isReadOnly ? 'El proyecto está terminado: el estado no se puede cambiar' : 'Cambiar estado de la unidad'}
-                    className={`w-full sm:w-auto min-h-[44px] px-4 py-2 rounded-lg text-base font-semibold border-2 shadow-sm outline-none focus:ring-2 focus:ring-offset-1 ${isReadOnly ? 'opacity-60 cursor-not-allowed' : 'cursor-pointer'} ${estadoStyles[formData.estado] ?? estadoStyles.Disponible}`}
+                    title={unidadBloqueada ? 'Unidad bloqueada: no se puede cotizar ni asignar' : isReadOnly ? 'El proyecto está terminado: el estado no se puede cambiar' : 'Cambiar estado de la unidad'}
+                    className={`w-full sm:w-auto min-h-[44px] px-4 py-2 rounded-lg text-base font-semibold border-2 shadow-sm outline-none focus:ring-2 focus:ring-offset-1 ${(isReadOnly || (unidadBloqueada && !puedeGestionarBloqueo)) ? 'opacity-60 cursor-not-allowed' : 'cursor-pointer'} ${estadoStyles[formData.estado] ?? estadoStyles.Disponible}`}
                 >
-                    {['Disponible', 'Reservado', 'Promesado', 'Escriturado'].map(s => (
-                      <option key={s} value={s} disabled={(bloqueaAvancePorReserva || debeReservarPrimero) && (s === 'Promesado' || s === 'Escriturado')}>● {s}</option>
+                    {(unit.type === 'Departamento'
+                      ? ['Disponible', 'Reservado', 'Promesado', 'Escriturado']
+                      : ['Libre Asignación', 'Disponible', 'Reservado', 'Promesado', 'Escriturado', 'Bloqueado']
+                    ).concat(formData.estado && !['Libre Asignación', 'Disponible', 'Reservado', 'Promesado', 'Escriturado', 'Bloqueado'].includes(formData.estado) ? [formData.estado] : []).map(s => (
+                      <option key={s} value={s} disabled={
+                        ((bloqueaAvancePorReserva || debeReservarPrimero) && (s === 'Promesado' || s === 'Escriturado'))
+                        || (s === 'Bloqueado' && !puedeGestionarBloqueo)
+                        || (unidadBloqueada && s !== 'Bloqueado' && s !== 'Libre Asignación' && s !== 'Disponible')
+                      }>● {s}</option>
                     ))}
                 </select>
+                {unidadBloqueada && (
+                    <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-red-100 text-red-800 text-xs font-bold">
+                      Bloqueado · no se puede cotizar ni asignar
+                    </span>
+                )}
                 {reservaPendiente && (
                     <span
                       className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-amber-100 text-amber-800 text-xs font-bold"
@@ -1679,7 +1698,9 @@ export const UnitDetail: React.FC<UnitDetailProps> = ({
                     title={canAssign && canAssignClient ? 'Clic para asignar cliente' : ''}
                     className={`p-8 bg-gray-50 rounded-2xl border border-dashed border-gray-200 text-gray-400 text-sm font-medium italic flex items-center justify-center gap-2 transition-all ${canAssign && canAssignClient && onAssignClient ? 'cursor-pointer hover:border-blue-300 hover:bg-blue-50/30 hover:text-blue-500' : ''}`}
                   >
-                    {canAssign && canAssignClient && onAssignClient ? (
+                    {unidadBloqueada ? (
+                      <><AlertTriangle className="w-5 h-5" /> Unidad bloqueada: no se puede asignar</>
+                    ) : canAssign && canAssignClient && onAssignClient ? (
                       <><UserPlus className="w-5 h-5" /> Clic para Asignar Cliente</>
                     ) : (
                       <><AlertTriangle className="w-5 h-5" /> Unidad sin Comprador Asignado</>

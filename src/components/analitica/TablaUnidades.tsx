@@ -17,6 +17,7 @@ const fmt1 = (n: number) => n.toLocaleString('es-CL', { minimumFractionDigits: 1
 const estiloEstado: Record<string, string> = {
   Disponible: 'text-gray-600', Reservado: 'text-indigo-500', Promesado: 'text-indigo-600',
   Escriturado: 'text-indigo-800', 'Libre Asignación': 'text-gray-400', Asignado: 'text-indigo-500',
+  Bloqueado: 'text-red-700',
 };
 
 /** Nivel 3: tabla de unidades de la selección. Fila clickeable -> abre la ficha real. */

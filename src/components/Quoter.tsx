@@ -829,7 +829,7 @@ export const Quoter: React.FC<QuoterProps> = ({
   const getAutoAccessories = useCallback(
     (deptUnit: RealEstateUnit): RealEstateUnit[] => {
       const available = (u: RealEstateUnit) =>
-        u.estado === 'Disponible' || u.estado === 'Libre Asignación';
+        (u.estado === 'Disponible' || u.estado === 'Libre Asignación') && u.estado !== 'Bloqueado';
       const results: RealEstateUnit[] = [];
       deptUnit.bodegas.forEach(num => {
         const found = units.find(u => u.type === 'Bodega' && u.numero === num && available(u));
@@ -1005,6 +1005,7 @@ export const Quoter: React.FC<QuoterProps> = ({
   const availableUnits = useMemo(() => {
     const ownClientId = selectedClient?.id;
     const candidates = units.filter(u => {
+      if (u.estado === 'Bloqueado') return false;
       const isCandidate =
         u.estado === 'Disponible' ||
         u.estado === 'Libre Asignación' ||
